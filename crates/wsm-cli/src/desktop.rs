@@ -25,6 +25,7 @@ fn dirs(name: &str) -> Result<InstanceDirs> { Ok(InstanceDirs::new(&paths::home(
 fn viewer_pid(d: &InstanceDirs) -> PathBuf { d.root.join("viewer.pid") }
 fn clip_pid(d: &InstanceDirs) -> PathBuf { d.root.join("clip.pid") }
 fn shown_marker(d: &InstanceDirs) -> PathBuf { d.root.join("gui.shown") }
+fn coherence_pid(d: &InstanceDirs) -> PathBuf { d.root.join("coherence.pid") }
 
 fn read_pid(p: &Path) -> Option<u32> {
     let pid = std::fs::read_to_string(p).ok()?.trim().parse().ok()?;
@@ -98,7 +99,7 @@ pub fn stop(name: &str) -> Result<i32> {
         && qemu_has_gtk(pid) && hypr::available() && let Some(w) = hypr::window_of(pid) {
         hypr::hide(&w);
     }
-    for f in [viewer_pid(&d), clip_pid(&d)] {
+    for f in [viewer_pid(&d), clip_pid(&d), coherence_pid(&d)] {
         if let Some(p) = read_pid(&f) { provider::kill(p); }
         let _ = std::fs::remove_file(f);
     }
@@ -107,6 +108,37 @@ pub fn stop(name: &str) -> Result<i32> {
         let _ = std::fs::remove_file(shown_marker(&d));
     }
     println!("desktop hidden; the VM keeps running (`wsm stop` suspends it)");
+    Ok(0)
+}
+
+/// Per-app mode: every macOS window becomes its own Hyprland window (wsm-coherence), and the full
+/// desktop window stays parked.
+pub fn apps(name: &str, clipboard: bool) -> Result<i32> {
+    let t0 = Instant::now();
+    crate::ensure_running(name, true)?;
+    let d = dirs(name)?;
+    let pid = provider::running_pid(&d).context("QEMU is not running")?;
+    if qemu_has_gtk(pid) && hypr::available() && let Some(w) = hypr::wait_window(pid, Duration::from_secs(5)) {
+        hypr::hide(&w);
+    }
+    if read_pid(&coherence_pid(&d)).is_none() {
+        let exe = std::env::current_exe()?.with_file_name("wsm-coherence");
+        anyhow::ensure!(exe.exists(), "{} not found next to wsm", exe.display());
+        let (m, key) = crate::target_for(name)?;
+        let log = std::fs::File::create(d.logs().join("coherence.log"))?;
+        use std::os::unix::process::CommandExt;
+        let child = Command::new(exe)
+            .arg("--vnc").arg(d.vnc_sock()).args(["--ssh-port", &m.ssh_port.to_string(), "--user", &m.user]).arg("--key").arg(&key)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).process_group(0).spawn()?;
+        std::fs::write(coherence_pid(&d), child.id().to_string())?;
+    }
+    if !shown_marker(&d).exists() {
+        let _ = crate::rpc("lease", name, json!({"delta": 1}));
+        std::fs::write(shown_marker(&d), "")?;
+    }
+    if clipboard { start_clip_sync(name, &d); }
+    println!("macOS apps as Hyprland windows in {:.1}s (`wsm gui stop` ends it; log: {})",
+        t0.elapsed().as_secs_f64(), d.logs().join("coherence.log").display());
     Ok(0)
 }
 
@@ -122,6 +154,7 @@ pub fn status(name: &str) -> Result<i32> {
         None if !gtk => println!("viewer: {}", if read_pid(&viewer_pid(&d)).is_some() { "open" } else { "closed" }),
         None => {}
     }
+    println!("per-app windows: {}", if read_pid(&coherence_pid(&d)).is_some() { "on" } else { "off" });
     println!("clipboard sync: {}", if read_pid(&clip_pid(&d)).is_some() { "on" } else { "off" });
     Ok(0)
 }

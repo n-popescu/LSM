@@ -77,7 +77,7 @@ enum Cmd {
     Resume,
     /// Show or hide the macOS desktop (Linux: any full-base instance; Windows: GPU instances)
     Gui {
-        #[arg(default_value = "start", value_parser = ["start", "stop", "logout", "status", "prewarm"])]
+        #[arg(default_value = "start", value_parser = ["start", "apps", "stop", "logout", "status", "prewarm"])]
         action: String,
         /// Linux/Hyprland: workspace to show the desktop on (default `name:macOS`, or $WSM_WORKSPACE)
         #[arg(long, short = 'w')]
@@ -292,6 +292,7 @@ fn run() -> Result<i32> {
         #[cfg(unix)]
         Cmd::Gui { action, workspace, windowed, no_clipboard } => match action.as_str() {
             "start" | "prewarm" => desktop::start(name, desktop::Opts { workspace, fullscreen: !windowed, clipboard: !no_clipboard }),
+            "apps" => desktop::apps(name, !no_clipboard),
             "stop" => desktop::stop(name),
             "status" => desktop::status(name),
             _ => bail!("`wsm gui {action}` is only for Windows GPU instances"),

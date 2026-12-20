@@ -35,7 +35,7 @@ build() {
   _root
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --frozen --release --bin wsm --bin wsmd
+  cargo build --frozen --release --bin wsm --bin wsmd --bin wsm-coherence
 }
 
 check() {
@@ -49,6 +49,7 @@ package() {
   _root
   install -Dm755 "$srcdir/target/release/wsm"  "$pkgdir/usr/bin/wsm"
   install -Dm755 "$srcdir/target/release/wsmd" "$pkgdir/usr/bin/wsmd"
+  install -Dm755 "$srcdir/target/release/wsm-coherence" "$pkgdir/usr/bin/wsm-coherence"
   install -Dm644 packaging/linux/wsmd.service   "$pkgdir/usr/lib/systemd/user/wsmd.service"
   install -Dm644 packaging/linux/wsm-kvm.conf   "$pkgdir/etc/modprobe.d/wsm-kvm.conf"
   # OpenCore templates are not in the repository; drop them here (or in ~/.local/share/wsm/runtime/firmware).

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wsm-core", "crates/wsm-cli", "crates/wsmd", "crates/wsm-builder"]
+members = ["crates/wsm-core", "crates/wsm-cli", "crates/wsmd", "crates/wsm-builder", "crates/wsm-coherence"]
 
 [workspace.package]
 version = "0.1.0"
