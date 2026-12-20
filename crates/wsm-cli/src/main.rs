@@ -13,6 +13,8 @@ mod linuxapps;
 mod macapps;
 mod logs;
 #[cfg(unix)]
+mod proxies;
+#[cfg(unix)]
 mod session;
 #[cfg(unix)]
 mod settings;

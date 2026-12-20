@@ -62,6 +62,9 @@ pub struct Session {
     pub sync_wallpaper: bool,
     pub tray: bool,
     pub swap_ctrl_cmd: bool,
+    /// macOS mode: each Linux window gets a macOS window (title bar, minimise, zoom, close,
+    /// Mission Control) that it follows (`wsmbridge proxies`).
+    pub proxies: bool,
 }
 
 impl Default for Config {
@@ -84,6 +87,7 @@ impl Default for Session {
             sync_wallpaper: false,
             tray: true,
             swap_ctrl_cmd: false,
+            proxies: true,
         }
     }
 }

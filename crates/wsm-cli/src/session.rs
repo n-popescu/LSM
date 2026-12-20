@@ -31,7 +31,7 @@ use wsm_core::provider;
 use wsm_core::ssh::Target;
 
 /// The workspace macOS mode uses: empty of tiled windows, so the desktop shows.
-const MAC_WS: &str = "macOS";
+pub const MAC_WS: &str = "macOS";
 const SUBMAP: &str = "wsm-macos";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +199,8 @@ struct Agent {
     /// they were on), given back in Linux mode.
     parked: Mutex<Vec<(String, String)>>,
     coherence: Mutex<Option<(Child, ChildStdin)>>,
+    /// macOS mode's proxy windows (`proxies`), dropped in Linux mode.
+    proxies: Mutex<Option<crate::proxies::Proxies>>,
     quitting: Mutex<bool>,
     catalog: Mutex<Vec<App>>,
     adhoc: Mutex<HashMap<String, App>>,
@@ -366,8 +368,19 @@ impl Agent {
                 }
                 hypr::batch(&cmds);
                 self.job(Job::Settings);
+                if self.cfg.proxies {
+                    match crate::proxies::start(&self.t(), is_ours) {
+                        Ok(p) => *self.proxies.lock().unwrap() = Some(p),
+                        Err(e) => log::warn!("session: no proxy windows: {e:#}"),
+                    }
+                }
             }
             Mode::Linux => {
+                // The bridge closes every proxy; minimised Linux windows come back first.
+                *self.proxies.lock().unwrap() = None;
+                let min: Vec<String> = hypr::clients().iter().filter(|c| c.workspace == crate::proxies::MINIMIZED)
+                    .map(|c| format!("movetoworkspacesilent name:{MAC_WS},address:{}", c.address)).collect();
+                if !min.is_empty() { hypr::batch(&min); }
                 self.coherence_cmd("apps");
                 sh(&self.cfg.show_bar);
                 let back = self.prev_ws.lock().unwrap().clone().unwrap_or_else(|| "1".into());
@@ -668,7 +681,7 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     let agent = Arc::new(Agent {
         name: name.to_string(), cfg: cfg.clone(), exe: std::env::current_exe()?,
         target: (m.user.clone(), m.ssh_port, key), gpu: m.gpu,
-        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), parked: Mutex::new(Vec::new()), coherence: Mutex::new(None), quitting: Mutex::new(false),
+        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), parked: Mutex::new(Vec::new()), coherence: Mutex::new(None), proxies: Mutex::new(None), quitting: Mutex::new(false),
         catalog: Mutex::new(if cfg.dock_apps { linuxapps::catalog() } else { Vec::new() }),
         adhoc: Mutex::default(), windows: Mutex::default(), launched: Mutex::default(), host_opened: Mutex::default(), jobs: Mutex::new(None),
     });

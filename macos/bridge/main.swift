@@ -15,6 +15,15 @@
 //       icon, with its real image and its menu, from the host's app bridge (tray/list every 2 s,
 //       trayicon/<id> as PNG when its tag changes). Clicks go back as tray/<id>?p=<entry>.
 //       One instance (~/.wsm/tray.lock). Replaces the text-only JXA "Linux" menu.
+//   wsmbridge proxies [--selftest]
+//       Linux windows as macOS knows them, in macOS mode: for each, a real macOS window (title bar,
+//       traffic lights, shadow) whose transparent content area lies exactly under the Linux window
+//       (Hyprland draws it on top of the macOS desktop). JSON lines in from the session agent:
+//       {"op":"set","id","title","x","y","w","h"} (the content rect, in global points, top-left
+//       origin, as CGWindowList gives them), {"op":"remove","id"}, {"op":"front","id"}. JSON lines
+//       out: {"ev":"hello","w","h"} (the main screen in points), then for what the person does to a
+//       proxy: "moved"/"resized" (with x, y, w, h), "minimized", "restored", "close", "focus".
+//       The agent makes the Linux window follow. Stdin closing ends it.
 //   wsmbridge activate PID      bring an app to the front
 //   wsmbridge version
 //
@@ -549,6 +558,183 @@ func runTray(_ args: [String]) -> Never {
     exit(0)
 }
 
+// MARK: - proxies
+
+/// A Linux window's stand-in among macOS's windows (`wsmbridge proxies`).
+final class ProxyWindow: NSWindow {
+    var lid = ""
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+final class Proxies: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    var wins: [String: ProxyWindow] = [:]
+    /// Set while a frame comes from the agent: AppKit's notifications of it are no person's doing.
+    var applying = false
+    let selftest: Bool
+    var events: [String] = []
+
+    init(selftest: Bool) { self.selftest = selftest }
+
+    func emit(_ o: [String: Any]) {
+        guard let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]),
+              let line = String(data: d, encoding: .utf8) else { return }
+        print(line)
+        fflush(stdout)
+        if let ev = o["ev"] as? String { events.append(ev) }
+    }
+
+    /// The primary screen's height: AppKit counts y up from its bottom, CGWindowList down from its top.
+    var screenH: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
+
+    func appKitRect(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> NSRect {
+        NSRect(x: x, y: Double(screenH) - y - h, width: w, height: h)
+    }
+
+    /// A window's content rect as the agent counts it (top-left origin, whole points).
+    func agentRect(_ w: NSWindow) -> [String: Int] {
+        let c = w.contentRect(forFrameRect: w.frame)
+        return ["x": Int(c.minX.rounded()), "y": Int((screenH - c.maxY).rounded()),
+                "w": Int(c.width.rounded()), "h": Int(c.height.rounded())]
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        let f = NSScreen.screens.first?.frame ?? .zero
+        emit(["ev": "hello", "w": Int(f.width), "h": Int(f.height)])
+        Thread.detachNewThread {
+            while let line = readLine() {
+                guard let d = line.data(using: .utf8),
+                      let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { continue }
+                DispatchQueue.main.async { self.apply(o) }
+            }
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+    }
+
+    func apply(_ o: [String: Any]) {
+        guard let op = o["op"] as? String, let id = o["id"] as? String else { return }
+        func num(_ k: String) -> Double? { (o[k] as? NSNumber)?.doubleValue }
+        switch op {
+        case "set":
+            guard let x = num("x"), let y = num("y"), let w = num("w"), let h = num("h"), w >= 1, h >= 1 else { return }
+            let win = wins[id] ?? make(id)
+            let title = o["title"] as? String ?? ""
+            if win.title != title { win.title = title }
+            let want = win.frameRect(forContentRect: appKitRect(x, y, w, h))
+            let cur = win.frame
+            if abs(want.minX - cur.minX) > 0.5 || abs(want.minY - cur.minY) > 0.5
+                || abs(want.width - cur.width) > 0.5 || abs(want.height - cur.height) > 0.5 {
+                applying = true
+                win.setFrame(want, display: true)
+                applying = false
+            }
+            if !win.isVisible && !win.isMiniaturized { applying = true; win.orderFront(nil); applying = false }
+            if selftest && events.count == 1 { runSelftest(win) }
+        case "remove":
+            if let win = wins.removeValue(forKey: id) {
+                win.delegate = nil
+                win.close()
+            }
+        case "front":
+            guard let win = wins[id] else { return }
+            applying = true
+            if win.isMiniaturized { win.deminiaturize(nil) }
+            NSApp.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
+            applying = false
+        default:
+            break
+        }
+    }
+
+    func make(_ id: String) -> ProxyWindow {
+        let w = ProxyWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+                            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                            backing: .buffered, defer: false)
+        w.lid = id
+        w.isReleasedWhenClosed = false
+        w.tabbingMode = .disallowed
+        // The content area shows the desktop through it: the Linux window lies over it on the host.
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.collectionBehavior = [.managed, .participatesInCycle, .fullScreenNone]
+        w.delegate = self
+        wins[id] = w
+        return w
+    }
+
+    func proxy(_ n: Notification) -> ProxyWindow? {
+        guard let w = n.object as? ProxyWindow, !applying, wins[w.lid] === w else { return nil }
+        return w
+    }
+
+    func windowDidMove(_ n: Notification) {
+        guard let w = proxy(n), !w.isMiniaturized else { return }
+        var o: [String: Any] = agentRect(w) as [String: Any]
+        o["ev"] = "moved"; o["id"] = w.lid
+        emit(o)
+    }
+
+    func windowDidResize(_ n: Notification) {
+        guard let w = proxy(n), !w.isMiniaturized else { return }
+        var o: [String: Any] = agentRect(w) as [String: Any]
+        o["ev"] = "resized"; o["id"] = w.lid
+        emit(o)
+    }
+
+    func windowDidMiniaturize(_ n: Notification) {
+        if let w = proxy(n) { emit(["ev": "minimized", "id": w.lid]) }
+    }
+
+    func windowDidDeminiaturize(_ n: Notification) {
+        if let w = proxy(n) { emit(["ev": "restored", "id": w.lid]) }
+    }
+
+    func windowDidBecomeKey(_ n: Notification) {
+        if let w = proxy(n) { emit(["ev": "focus", "id": w.lid]) }
+    }
+
+    /// The Linux window closes; the agent removes the proxy once it has.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if let w = sender as? ProxyWindow, wins[w.lid] === w { emit(["ev": "close", "id": w.lid]) }
+        return false
+    }
+
+    /// CI: what a person does to a window, through AppKit, and the events it gives.
+    var steps: [() -> Void] = []
+
+    func runSelftest(_ w: ProxyWindow) {
+        steps = [
+            { w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) },
+            { w.setFrameOrigin(NSPoint(x: w.frame.minX + 40, y: w.frame.minY - 30)) },
+            { w.setContentSize(NSSize(width: 500, height: 300)) },
+            { w.miniaturize(nil) },
+            { w.deminiaturize(nil) },
+            { w.performClose(nil) },
+            { log("selftest: events \(self.events.joined(separator: " "))") },
+        ]
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.step() }
+    }
+
+    func step() {
+        guard !steps.isEmpty else { return }
+        let s = steps.removeFirst()
+        s()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.step() }
+    }
+}
+
+func runProxies(_ args: [String]) -> Never {
+    setvbuf(stdout, nil, _IOLBF, 0)
+    let app = NSApplication.shared
+    // No Dock icon or Cmd-Tab entry of its own: the stand-ins are the Linux apps there.
+    app.setActivationPolicy(.accessory)
+    let p = Proxies(selftest: args.contains("--selftest"))
+    app.delegate = p
+    app.run()
+    exit(0)
+}
+
 // MARK: - main
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -556,12 +742,13 @@ switch args.first {
 case "windows": runWindows(args)
 case "view": runView(args)
 case "tray": runTray(args)
+case "proxies": runProxies(args)
 case "activate":
     if let p = args.dropFirst().first.flatMap({ pid_t($0) }), let a = NSRunningApplication(processIdentifier: p) {
         a.activate(options: [.activateAllWindows])
     }
 case "version": print(bridgeVersion)
 default:
-    log("usage: wsmbridge windows|view|tray|activate|version (see the source header)")
+    log("usage: wsmbridge windows|view|tray|proxies|activate|version (see the source header)")
     exit(2)
 }

@@ -50,34 +50,42 @@
                  first_shown.get_or_insert(shown);
                  screens.push(Box::new(SharedScreen {
                      screen,
-@@ -1797,6 +1811,8 @@
+@@ -1797,6 +1811,10 @@
      holds: Mutex<Vec<Weak<DisplayHold>>>,
      /// The surface's IOSurface ID, 0 for none.
      surface_id: AtomicU32,
 +    /// wsm: how many presents the display took, which the exporter (`export`) watches.
 +    pub(crate) shows: AtomicU64,
++    /// wsm: signalled at each present, so the exporter draws it at once instead of polling.
++    pub(crate) shows_signal: (std::sync::Mutex<()>, std::sync::Condvar),
      /// The window, once it has opened.
      window: OnceLock<Arc<Window>>,
      /// A surface of a format the sink cannot draw was logged.
-@@ -1829,6 +1845,7 @@
+@@ -1829,6 +1847,8 @@
              retired: Mutex::default(),
              holds: Mutex::default(),
              surface_id: AtomicU32::new(0),
 +            shows: AtomicU64::new(0),
++            shows_signal: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
              window: OnceLock::new(),
              refused: AtomicBool::new(false),
              formats: Mutex::new(None),
-@@ -1938,6 +1955,7 @@
+@@ -1938,6 +1958,12 @@
              }
              *shown = (shown.0.wrapping_add(1), Arc::new(next));
          }
-+        self.shows.fetch_add(1, Ordering::AcqRel);
++        {
++            // Under the signal's lock, so the exporter's check and wait cannot miss it.
++            let _signal = self.shows_signal.0.lock();
++            self.shows.fetch_add(1, Ordering::AcqRel);
++            self.shows_signal.1.notify_all();
++        }
          if let Shows::Surface(_, Some(shown)) = &shows {
              reims_vgpu_vulkan::recorder::present(&shown.texture);
          }
 --- a/crates/reims-vgpu/src/graphics/export.rs
 +++ b/crates/reims-vgpu/src/graphics/export.rs
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,373 @@
 +//! wsm: display 0's frames handed to one Wayland client as dma-bufs, with no read-back.
 +//!
 +//! **Why.** A read ([`super::read`]) draws the display into a texture, copies it to a staging
@@ -99,6 +107,9 @@
 +//!   scanout's refresh, or 250 ms gone by) and the draw into that buffer has finished on the GPU:
 +//!   `u32` magic `0x52564746`, the index, the device's present count (`u64`), and the draw's time
 +//!   in microseconds (`u32`). A new `BUFS` may come instead, after which the ask is void.
++//!
++//! **Queue.** The window sink's (`ScanoutDraw::new`): a GPU queue no other command queue shares,
++//! since a frame waits for it as a window's present does.
 +//!
 +//! **Order.** The draw is waited for before the answer, so the client's compositor reads a
 +//! finished frame. Each surface's acquire is recorded before each draw into it, since the
@@ -217,7 +228,7 @@
 +        if set.as_ref().is_none_or(|t| t.size != (width, height)) {
 +            let made = crate::entry::run(|_| {
 +                let draw = draw
-+                    .get_or_init(|| ScanoutDraw::for_reads(Arc::clone(&s.platform), &s.region, &s.shown, &s.presented))
++                    .get_or_init(|| ScanoutDraw::new(Arc::clone(&s.platform), &s.region, &s.shown, &s.presented))
 +                    .as_ref()?;
 +                Set::new(draw, width, height)
 +            });
@@ -260,7 +271,14 @@
 +            if now != sent || (scanout && last.elapsed() >= period) || last.elapsed() >= AT_LEAST {
 +                break Some(now);
 +            }
-+            std::thread::sleep(Duration::from_micros(500));
++            // Woken by the next present (`Presented::shows_signal`); else at the scanout's next
++            // refresh, a mode change's check, or the at-least deadline.
++            let (lock, signal) = &s.presented.shows_signal;
++            let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++            if s.presented.shows.load(Ordering::Acquire) == sent {
++                let wait = if scanout { period.saturating_sub(last.elapsed()) } else { Duration::from_millis(20) };
++                drop(signal.wait_timeout(guard, wait.max(Duration::from_micros(200))));
++            }
 +        };
 +        let Some(presents) = presents else { continue };
 +        let started = Instant::now();

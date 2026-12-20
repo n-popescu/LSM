@@ -426,6 +426,20 @@ pub fn focused_monitor() -> Option<(u32, u32, f64)> {
 }
 
 /// Output name (`DP-1`) of the monitor `focused_monitor` describes: where the macOS desktop goes.
+/// A monitor's name, top-left and logical size.
+pub type MonitorGeometry = (String, (i32, i32), (f64, f64));
+
+/// The guest's monitor in the layout: name, top-left and size in logical pixels (its size over its
+/// scale), as windows' `at` and `size` count them.
+pub fn guest_monitor_geometry() -> Option<MonitorGeometry> {
+    let m = guest_monitor()?;
+    let scale = m["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+    let (w, h) = (m["width"].as_f64()?, m["height"].as_f64()?);
+    // A monitor turned a quarter shows its height across.
+    let (w, h) = if m["transform"].as_u64().is_some_and(|t| t % 2 == 1) { (h, w) } else { (w, h) };
+    Some((m["name"].as_str()?.to_string(), (m["x"].as_i64()? as i32, m["y"].as_i64()? as i32), (w / scale, h / scale)))
+}
+
 pub fn guest_monitor_name() -> Option<String> {
     guest_monitor()?["name"].as_str().map(str::to_string)
 }

@@ -37,6 +37,39 @@ grep -q '"key": *"Enter"' "$work/posts.log" || { echo "Return did not reach the 
 screencapture -x "$work/../bridge-view.png" || true
 kill $v 2>/dev/null || true
 
+echo "== proxies"
+# A Linux window's stand-in: placed where the agent says, then moved, resized, minimised, restored
+# and closed through AppKit (--selftest), each of which must come back as an event.
+{ echo '{"op":"set","id":"0xa","title":"CI Linux proxy","x":200,"y":150,"w":640,"h":400}'; sleep 10; } \
+    | "$bin" proxies --selftest > "$work/prox.out" 2> "$work/prox.log" &
+px=$!
+sleep 1
+"$bin" windows --once > "$work/w3.json"
+python3 -c "
+import json,sys
+w=[x for x in json.load(open(sys.argv[1])) if x['title']=='CI Linux proxy']
+print(w)
+assert w, 'proxy window missing'
+x=w[0]
+# CGWindowList bounds hold the title bar above the content rect the agent gave.
+assert x['x']==200 and x['w']==640 and x['y']+x['h']==550 and x['h']>400, 'proxy at the wrong place'
+" "$work/w3.json"
+wait $px || true
+cat "$work/prox.log"; cat "$work/prox.out"
+python3 -c "
+import json,sys
+ev=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+kinds=[e['ev'] for e in ev]
+print(kinds)
+assert kinds[0]=='hello' and ev[0]['w']>0
+for k in ['focus','moved','resized','minimized','restored','close']: assert k in kinds, k+' missing'
+m=[e for e in ev if e['ev']=='moved'][0]
+assert (m['x'],m['y'],m['w'],m['h'])==(240,180,640,400), m
+r=[e for e in ev if e['ev']=='resized'][-1]
+assert (r['w'],r['h'])==(500,300), r
+assert all(e.get('id')=='0xa' for e in ev[1:])
+" "$work/prox.out"
+
 echo "== tray"
 "$bin" tray --url "http://127.0.0.1:$port/tok/" --selftest 2> "$work/tray.log" &
 tr=$!

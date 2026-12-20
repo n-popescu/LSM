@@ -271,6 +271,14 @@ The plan:
 - Test the bridge half in CI (`ci-test.sh`, a fake agent on stdin). The Hyprland half needs the real
   session.
 
+**Built so far (2026-12-20), first run with macOS pending:** `wsmbridge proxies` (bridge) and
+`crates/wsm-cli/src/proxies.rs` (agent, started in macOS mode, `[session] proxies = false` turns it
+off). Each floating Linux window on the macOS workspace gets a proxy whose transparent content rect
+lies under it, so macOS draws its title bar and shadow around the Linux window. Drag, resize,
+zoom, minimise (to `special:wsm-min`), restore from the Dock, close and title-bar focus go back to
+Hyprland; Hyprland's focus brings the proxy to the front. `ci-test.sh` drives a proxy through
+AppKit on the macOS runner. Not done: the z-order part (covered Linux windows) above.
+
 ### B. Linux mode: render occluded macOS windows
 
 Linux mode crops each macOS window out of the single VNC framebuffer, so where macOS windows overlap,
