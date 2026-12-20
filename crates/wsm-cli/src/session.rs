@@ -368,12 +368,6 @@ impl Agent {
                 }
                 hypr::batch(&cmds);
                 self.job(Job::Settings);
-                if self.cfg.proxies {
-                    match crate::proxies::start(&self.t(), is_ours) {
-                        Ok(p) => *self.proxies.lock().unwrap() = Some(p),
-                        Err(e) => log::warn!("session: no proxy windows: {e:#}"),
-                    }
-                }
             }
             Mode::Linux => {
                 // The bridge closes every proxy; minimised Linux windows come back first.
@@ -413,6 +407,7 @@ impl Agent {
             }
         }
         *self.mode.lock().unwrap() = want;
+        self.start_proxies();
         log::info!("session: {} mode in {} ms", want.name(), t.elapsed().as_millis());
         format!("{} mode", want.name())
     }
@@ -487,6 +482,17 @@ impl Agent {
         }
     }
 
+    /// macOS mode's proxy windows, unless they run already or are turned off.
+    fn start_proxies(&self) {
+        if !self.cfg.proxies || *self.mode.lock().unwrap() != Mode::MacOs { return; }
+        let mut p = self.proxies.lock().unwrap();
+        if p.as_ref().is_some_and(crate::proxies::Proxies::alive) { return; }
+        match crate::proxies::start(&self.t(), is_ours) {
+            Ok(n) => *p = Some(n),
+            Err(e) => log::warn!("session: no proxy windows: {e:#}"),
+        }
+    }
+
     /// Guest-side work, one at a time (each is an SSH command or a few).
     fn worker(self: Arc<Self>, rx: mpsc::Receiver<Job>, port: u16, token: String) {
         for j in rx {
@@ -500,6 +506,9 @@ impl Agent {
                         Ok(fresh) => {
                             // wsm-coherence chose its window source when it connected: restart it onto the bridge.
                             if fresh { self.restart_coherence(); }
+                            // A session that began with the VM: proxies started before SSH or
+                            // this bridge were there, and ended.
+                            self.start_proxies();
                             true
                         }
                         Err(e) => { log::warn!("session: {e:#} (coherence uses the JXA window list, the tray a text menu, Linux windows Safari)"); false }

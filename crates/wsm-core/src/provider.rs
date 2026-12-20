@@ -481,8 +481,12 @@ pub fn spawn(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) -> Re
     // packaging/arch/reims/gpu-export.patch: display 0's frames as dma-bufs for wsm-coherence
     // (`--gpu`), with no read-back into QEMU and no VNC frames. An unpatched build ignores it.
     #[cfg(target_os = "linux")]
+    // `WSM_GPU_EXPORT=0` in wsmd's environment leaves it off (VNC frames), to tell its faults apart.
     if m.gpu && !crate::config::load().gpu_window {
         let _ = std::fs::remove_file(d.gpu_sock());
+    }
+    #[cfg(target_os = "linux")]
+    if m.gpu && !crate::config::load().gpu_window && std::env::var_os("WSM_GPU_EXPORT").is_none_or(|v| v != "0") {
         cmd.env("REIMS_VGPU_EXPORT_SOCKET", d.gpu_sock());
     }
     #[cfg(windows)]

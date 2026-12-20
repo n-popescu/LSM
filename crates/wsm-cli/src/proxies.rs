@@ -112,6 +112,11 @@ pub struct Proxies {
     child: Mutex<Child>,
 }
 
+impl Proxies {
+    /// Still talking to the bridge (not ended, nor stopped).
+    pub fn alive(&self) -> bool { !self.stop.load(Ordering::SeqCst) }
+}
+
 impl Drop for Proxies {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
