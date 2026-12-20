@@ -412,6 +412,11 @@ pub fn build_env(m: &Manifest, rt: &Runtime, logs: &Path) -> Vec<(String, String
         // viewer) shows the accelerated desktop. With gpu_window the library also opens its window.
         if !crate::config::load().gpu_window { e.push(("REIMS_VGPU_WINDOW".into(), "0".into())); }
         e.push(("REIMS_VGPU_LOG".into(), "info".into()));
+        // Without its window the library offers macOS one fixed mode (1920x1080, 60 Hz);
+        // packaging/arch/reims/headless-mode.patch makes it this one: the instance's size at the
+        // guest monitor's refresh rate. An unpatched build ignores it.
+        #[cfg(target_os = "linux")]
+        e.push(("REIMS_VGPU_HEADLESS_MODE".into(), headless_mode(&m.display, refresh_hz())));
     } else if m.gpu {
         e.push(("REIMS_VGPU_WINDOW".into(), "1".into()));
         e.push(("REIMS_VGPU_LOG".into(), "info".into()));
@@ -427,6 +432,13 @@ fn refresh_hz() -> f64 {
     std::env::var("WSM_REFRESH_HZ").ok().and_then(|v| v.parse().ok())
         .or_else(|| crate::hypr::available().then(crate::hypr::focused_monitor).flatten().map(|m| m.2))
         .unwrap_or(60.0)
+}
+
+/// `REIMS_VGPU_HEADLESS_MODE` for a display of `size` (`2560x1440`) at `hz`, rounded to whole hertz
+/// (a 179.96 Hz monitor offers 180).
+pub fn headless_mode(size: &str, hz: f64) -> String {
+    let hz = if hz.is_finite() && hz >= 1.0 { hz.round() as u32 } else { 60 };
+    format!("{}@{hz}", size.trim())
 }
 
 /// One frame at `hz`, in whole milliseconds rounded down (so 144 Hz → 6 ms, never slower than
@@ -639,6 +651,9 @@ mod tests {
         assert_eq!(rt.for_instance(&core).qemu(), rt.qemu());
         let env = build_env(&m, &rt, Path::new("/tmp"));
         assert!(env.iter().any(|(k, v)| k == "REIMS_VGPU_WINDOW" && v == "0"), "headless by default");
+        assert!(env.iter().any(|(k, v)| k == "REIMS_VGPU_HEADLESS_MODE" && v.starts_with(&format!("{}@", m.display))));
+        assert_eq!(headless_mode("2560x1440", 179.96), "2560x1440@180");
+        assert_eq!(headless_mode("1920x1080", f64::NAN), "1920x1080@60");
     }
 
     #[test]

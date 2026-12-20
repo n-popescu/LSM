@@ -64,6 +64,7 @@ package() {
   install -Dm644 packaging/arch/qemu-wsm/vnc-refresh-interval.patch "$pkgdir/usr/share/wsm/qemu-wsm/vnc-refresh-interval.patch"
   # GPU instances: builds reims-vgpu's QEMU into ~/.local/share/wsm/runtime/reims (per user).
   install -Dm755 packaging/arch/reims/build.sh "$pkgdir/usr/share/wsm/reims/build.sh"
+  install -Dm644 packaging/arch/reims/headless-mode.patch "$pkgdir/usr/share/wsm/reims/headless-mode.patch"
   # OpenCore templates are not in the repository; drop them here (or in ~/.local/share/wsm/runtime/firmware).
   install -dm755 "$pkgdir/usr/share/wsm/firmware"
   local w="$srcdir/target/release/wsm"

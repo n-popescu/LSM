@@ -1,0 +1,51 @@
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 9ce42b2b6..e7aeeab1b 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -421,6 +421,37 @@ const FALLBACK_MODE: Mode = Mode {
+     scale_120ths: 0,
+ };
+ 
++/// The mode a display without a window offers: `REIMS_VGPU_HEADLESS_MODE` (`<width>x<height>` or
++/// `<width>x<height>@<hz>`, read once) where it parses, else [`FALLBACK_MODE`]. A host that shows
++/// the display another way (VNC) sizes the guest's desktop with it.
++fn headless_mode() -> Mode {
++    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| {
++        std::env::var("REIMS_VGPU_HEADLESS_MODE")
++            .ok()
++            .and_then(|v| parse_headless_mode(&v))
++            .unwrap_or(FALLBACK_MODE)
++    })
++}
++
++fn parse_headless_mode(v: &str) -> Option<Mode> {
++    let (size, hz) = match v.trim().split_once('@') {
++        Some((s, h)) => (s, Some(h.trim().parse::<f64>().ok().filter(|h| *h >= 1.0 && *h <= 1000.0)?)),
++        None => (v.trim(), None),
++    };
++    let (w, h) = size.split_once('x')?;
++    let (width, height) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
++    if !(640..=8192).contains(&width) || !(480..=8192).contains(&height) {
++        return None;
++    }
++    Some(Mode {
++        width,
++        height,
++        refresh_mhz: hz.map_or(FALLBACK_MODE.refresh_mhz, |h| (h * 1000.0).round() as u32),
++        scale_120ths: 0,
++    })
++}
++
+ /// The displays `config` makes ([`GraphicsConfig::display_count`]): 0 and 1 are one;
+ /// [`Error::InvalidArgument`] for a count past `RGFX_DISPLAYS_MAX`, or display windows that are
+ /// not one for each display from 1 where display 0 has a window, and none where it has none.
+@@ -5131,7 +5162,7 @@ struct HeadlessScreen {
+ 
+ impl Screen for HeadlessScreen {
+     fn mode(&self) -> Mode {
+-        FALLBACK_MODE
++        headless_mode()
+     }
+ 
+     fn scanout(&self, scanout: Option<Scanout>) {

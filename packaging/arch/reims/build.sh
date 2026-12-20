@@ -81,6 +81,19 @@ else
     vnc=stock
 fi
 
+# wsm's headless-mode patch: without its own window (REIMS_VGPU_WINDOW=0, how wsm runs it) the
+# library offers macOS a fixed 1920x1080 at 60 Hz; REIMS_VGPU_HEADLESS_MODE=<w>x<h>@<hz> sets the
+# mode instead, so the desktop matches the monitor. Undone by the checkout above on the next run.
+hpatch=$here/headless-mode.patch
+[[ -f $hpatch ]] || hpatch=/usr/share/wsm/reims/headless-mode.patch
+if [[ -f $hpatch ]] && (cd "$src" && patch -p1 --dry-run -s <"$hpatch" >/dev/null 2>&1); then
+    (cd "$src" && patch -p1 -s <"$hpatch")
+    headless=patched
+else
+    echo "note: wsm's headless-mode patch does not apply to this reims-vgpu; macOS stays at 1920x1080, 60 Hz"
+    headless=stock
+fi
+
 say "building reims-vgpu $commit (the Vulkan library, then QEMU; 10-30 minutes the first time)"
 # QEMU_CONFIGURE reaches QEMU's configure (the Makefile adds --target-list and --enable-reims-vgpu).
 # Every audio backend wsm can pick, GTK off (the device's frames reach wsm over VNC), our prefix.
@@ -101,8 +114,8 @@ install -m755 "$build/reims-vgpu-compile" "$tmp/bin/reims-vgpu-compile"
 install -m644 "$src/firmware/prebuilt/ReimsGraphics.rom" "$tmp/ReimsGraphics.rom"
 mkdir -p "$tmp/kexts"
 cp -a "$src/guest/prebuilt/set.toml" "$src"/guest/prebuilt/*.kext "$tmp/kexts/"
-printf '{\n  "reims": "%s",\n  "repo": "%s",\n  "vnc_refresh": "%s",\n  "built": "%s"\n}\n' \
-    "$commit" "$REPO" "$vnc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp/build.json"
+printf '{\n  "reims": "%s",\n  "repo": "%s",\n  "vnc_refresh": "%s",\n  "headless_mode": "%s",\n  "built": "%s"\n}\n' \
+    "$commit" "$REPO" "$vnc" "$headless" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp/build.json"
 rm -rf "$dest.old"
 [[ -e $dest ]] && mv "$dest" "$dest.old"
 mv "$tmp" "$dest"
