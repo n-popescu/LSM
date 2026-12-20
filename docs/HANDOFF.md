@@ -141,6 +141,33 @@ Later the same day, after the owner ran the root steps (`ignore_msrs`, packages,
     pseudo-encoding (-239) in `rfb.rs`.
   - `hide_bar`/`show_bar` are one SIGUSR1 toggle: any extra signal leaves Waybar inverted.
 
+- Daily use on the real machine, what broke and why:
+  - **The PC has 15 GiB and the VM takes 6.** A reims rebuild at full `-j` next to the running VM
+    made the kernel OOM-kill the whole Hyprland session (the owner was logged out). Build with
+    `CARGO_BUILD_JOBS=4` / `make -j4`, or stop the VM, and launch long builds with `setsid -f`.
+  - **reims-vgpu without its window offers macOS one fixed mode, 1920x1080 at 60 Hz**, whatever
+    `resolution=` says (that property only sizes the window). `packaging/arch/reims/headless-mode.patch`
+    makes the library read `REIMS_VGPU_HEADLESS_MODE=<w>x<h>@<hz>`, which `build_env` sets from the
+    instance's display and the guest monitor's refresh. `build.json` records `headless_mode`.
+  - **macOS's Local Network privacy silently blocks GUI apps from the host's 10.0.2.2**: the Linux
+    app stand-ins (all one applet binary, so one identity to macOS) could never reach the bridge,
+    so they opened and quit. The agent keeps a reverse SSH tunnel to the guest's loopback (exempt);
+    the applets and the tray try 127.0.0.1 first, then 10.0.2.2.
+  - Stand-in icons: osacompile names `droplet.icns` and adds an `Assets.car` whose icon macOS
+    prefers; both are replaced. System icons can be read-only (cups), and a read-only copy in the
+    guest failed every later upload.
+  - HyDE sets `DCONF_PROFILE` to a file that does not exist, so `gsettings` answers defaults (light)
+    and every restart switched macOS to light. Dark mode now comes from the desktop portal.
+  - The macOS app scan (zsh is the guest's login shell) stopped at an empty glob, then, once past
+    it, hung on `qlmanage` for WSM Bridge.app; and wsm's own `wsm-macos-*.desktop` entries were
+    mirrored back as "Safari (Linux)" stand-ins.
+  - **Apple Account sign-in failed** ("verification failed", `akd`: `AKAnisetteError -8008`): the
+    serial was `C02` + random hex. `wsm_core::smbios` ports macserial's iMac20,1 serial/MLB rules;
+    new instances get one, `wsm identity --new` replaces a stopped instance's. The owner checks the
+    serial at checkcoverage.apple.com (CAPTCHA: theirs to do).
+  - Two monitors: macOS mode moves the windows on the guest monitor's workspace to the other
+    monitor and gives them back in Linux mode.
+
 Open:
 - The runtime VM (`provider.rs`) still attaches OpenCore writable on SATA (`snapshot=on`, so each
   QEMU start is clean). A macOS update that restarts inside the same QEMU run may hit the same
