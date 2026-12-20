@@ -2,7 +2,7 @@
 //! with hyprland-toplevel-export, JPEG-encode it, and serve it as an MJPEG page on loopback. macOS
 //! shows it in a real macOS window with the WSM Bridge app (`wsmbridge view`; Safari opens the page
 //! when the bridge isn't installed), at 10.0.2.2 (QEMU's user network maps that to the host's
-//! 127.0.0.1). Resizing or closing that window resizes or closes the Linux one. Keys typed in it come back and go to the Linux window via `hyprctl sendshortcut`,
+//! 127.0.0.1). Resizing or closing that window resizes or closes the Linux one. Keys typed in it come back and go to the Linux window via Hyprland's `sendshortcut`,
 //! with Cmd mapped to Ctrl so Cmd+C / Cmd+V do what a Mac user expects.
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -187,18 +187,19 @@ pub fn keysym(key: &str) -> Option<(String, bool)> {
 
 /// The Hyprland side of a viewer's resize or close.
 fn window_op(addr: &str, op: &str, body: &str) {
-    let Some(args) = window_op_args(addr, op, body) else { return };
-    log::info!("viewer: hyprctl {}", args.join(" "));
-    let _ = std::process::Command::new("hyprctl").args(&args).output();
+    let Some(cmd) = window_op_cmd(addr, op, body) else { return };
+    log::info!("viewer: hyprctl dispatch {cmd}");
+    wsm_core::hypr::batch(&[cmd]);
 }
 
-pub fn window_op_args(addr: &str, op: &str, body: &str) -> Option<Vec<String>> {
+/// The dispatcher for a viewer's resize or close (old syntax; `hypr::batch` translates it for a Lua config).
+pub fn window_op_cmd(addr: &str, op: &str, body: &str) -> Option<String> {
     match op {
-        "/close" => Some(vec!["dispatch".into(), "closewindow".into(), format!("address:{addr}")]),
+        "/close" => Some(format!("closewindow address:{addr}")),
         "/resize" => {
             let v: serde_json::Value = serde_json::from_str(body).ok()?;
             let (w, h) = (v["w"].as_u64()?.clamp(50, 16384), v["h"].as_u64()?.clamp(50, 16384));
-            Some(vec!["dispatch".into(), "resizewindowpixel".into(), format!("exact {w} {h},address:{addr}")])
+            Some(format!("resizewindowpixel exact {w} {h},address:{addr}"))
         }
         _ => None,
     }
@@ -215,8 +216,7 @@ fn send_key(addr: &str, body: &str) {
     // Hyprland maps the keysym to its physical key, so a shifted character ("exclam", "A") needs SHIFT
     // held exactly when the browser saw Shift.
     if shift || v["shift"].as_bool() == Some(true) { mods.push("SHIFT"); }
-    let arg = format!("{},{},address:{addr}", mods.join(" "), sym);
-    let _ = std::process::Command::new("hyprctl").args(["dispatch", "sendshortcut", &arg]).output();
+    wsm_core::hypr::batch(&[format!("sendshortcut {},{},address:{addr}", mods.join(" "), sym)]);
 }
 
 fn handle(mut s: TcpStream, token: &str, title: &str, addr: &str, shared: Shared) -> Result<()> {
@@ -303,10 +303,10 @@ mod tests {
 
     #[test]
     fn viewer_resize_and_close() {
-        assert_eq!(window_op_args("0xab", "/close", "{}").unwrap(), ["dispatch", "closewindow", "address:0xab"]);
-        assert_eq!(window_op_args("0xab", "/resize", r#"{"w":800,"h":600}"#).unwrap()[2], "exact 800 600,address:0xab");
-        assert_eq!(window_op_args("0xab", "/resize", r#"{"w":1,"h":99999}"#).unwrap()[2], "exact 50 16384,address:0xab");
-        assert!(window_op_args("0xab", "/resize", "nope").is_none());
+        assert_eq!(window_op_cmd("0xab", "/close", "{}").unwrap(), "closewindow address:0xab");
+        assert_eq!(window_op_cmd("0xab", "/resize", r#"{"w":800,"h":600}"#).unwrap(), "resizewindowpixel exact 800 600,address:0xab");
+        assert_eq!(window_op_cmd("0xab", "/resize", r#"{"w":1,"h":99999}"#).unwrap(), "resizewindowpixel exact 50 16384,address:0xab");
+        assert!(window_op_cmd("0xab", "/resize", "nope").is_none());
     }
 
     #[test]

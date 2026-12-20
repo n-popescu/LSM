@@ -591,9 +591,10 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
 
     // Binds: the toggle everywhere; in macOS mode only the submap's (launcher, toggle, moving Linux
     // windows with Super+Ctrl+drag), so every other Super shortcut is Command for macOS.
+    // A config reload drops binds set at runtime: they are set again on `configreloaded`.
     let exe = agent.exe.display().to_string();
     let (toggle, launch) = (cfg.toggle_key.trim().to_string(), cfg.launcher_key.trim().to_string());
-    hypr::keywords(&[
+    let binds = vec![
         format!("bind {toggle}, exec, {exe} mode toggle"),
         format!("submap {SUBMAP}"),
         format!("bind {toggle}, exec, {exe} mode toggle"),
@@ -601,7 +602,8 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
         "bindm SUPER CTRL, mouse:272, movewindow".into(),
         "bindm SUPER CTRL, mouse:273, resizewindow".into(),
         "submap reset".into(),
-    ]);
+    ];
+    hypr::keywords(&binds);
 
     // Windows that exist already.
     for c in hypr::clients() {
@@ -660,6 +662,11 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
                 }
             }
             "closewindow" => { agent.windows.lock().unwrap().remove(&format!("0x{data}")); }
+            "configreloaded" => {
+                log::info!("session: Hyprland reloaded its config, setting the binds again");
+                hypr::keywords(&binds);
+                if *agent.mode.lock().unwrap() == Mode::MacOs { hypr::batch(&[format!("submap {SUBMAP}")]); }
+            }
             "movewindowv2" => {
                 let mut p = data.splitn(3, ',');
                 if let (Some(a), Some(_), Some(ws)) = (p.next(), p.next(), p.next())

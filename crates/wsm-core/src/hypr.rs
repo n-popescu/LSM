@@ -84,6 +84,162 @@ fn json(args: &[&str]) -> Option<Value> {
     serde_json::from_str(&hyprctl(args)?).ok()
 }
 
+/// How the compositor takes dispatchers and binds. Hyprland 0.57 with a Lua config (`hyprland.lua`)
+/// refuses the old `dispatch name args` strings and has no `keyword`: everything goes through
+/// `hyprctl eval '<lua>'` with `hl.dsp.*` dispatchers and `hl.bind`. A hyprlang config still takes
+/// the old syntax. The rest of wsm speaks the old syntax; [`lua_dispatch`] and [`lua_binds`]
+/// translate it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect { Legacy, Lua }
+
+/// The session's dialect, asked once per Hyprland instance: only a Lua config answers `eval`.
+pub fn dialect() -> Dialect {
+    static CACHE: std::sync::Mutex<Option<(String, Dialect)>> = std::sync::Mutex::new(None);
+    let sig = instance().map(|i| i.signature).unwrap_or_default();
+    if let Some((s, d)) = CACHE.lock().unwrap().as_ref() && *s == sig { return *d; }
+    let d = match hyprctl(&["eval", "return 1"]) {
+        Some(o) if o.trim() == "ok" => Dialect::Lua,
+        _ => Dialect::Legacy,
+    };
+    log::debug!("hyprctl: {d:?} config");
+    *CACHE.lock().unwrap() = Some((sig, d));
+    d
+}
+
+/// A Lua string literal.
+pub fn lua_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => o.push_str("\\\\"),
+            '"' => o.push_str("\\\""),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => o.push_str(&format!("\\{}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// `ARGS,address:0x..` → (ARGS, Some(selector)); `address:0x..` alone → ("", Some(selector)).
+fn split_window(args: &str) -> (&str, Option<&str>) {
+    if args.starts_with("address:") { return ("", Some(args)); }
+    match args.rfind(",address:") {
+        Some(i) => (&args[..i], Some(&args[i + 1..])),
+        None => (args, None),
+    }
+}
+
+fn win_field(sel: Option<&str>) -> String {
+    sel.map(|s| format!(", window={}", lua_str(s.trim()))).unwrap_or_default()
+}
+
+/// One old-style dispatcher (`movetoworkspacesilent special:wsm,address:0x1`) as a Lua dispatcher
+/// expression (`hl.dsp.window.move({...})`). None for a dispatcher wsm doesn't use.
+pub fn lua_dispatch(cmd: &str) -> Option<String> {
+    let cmd = cmd.trim();
+    let (name, args) = cmd.split_once(char::is_whitespace).map(|(n, a)| (n, a.trim())).unwrap_or((cmd, ""));
+    let (rest, sel) = split_window(args);
+    let w = win_field(sel);
+    let num = |s: &str| s.trim().parse::<i64>().ok();
+    Some(match name {
+        "exit" => "hl.dsp.exit()".into(),
+        "exec" => format!("hl.dsp.exec_cmd({})", lua_str(args)),
+        "workspace" => format!("hl.dsp.focus({{workspace={}}})", lua_str(args)),
+        "movetoworkspace" | "movetoworkspacesilent" => {
+            let follow = name == "movetoworkspace";
+            format!("hl.dsp.window.move({{workspace={}, follow={follow}{w}}})", lua_str(rest.trim()))
+        }
+        "focuswindow" => format!("hl.dsp.focus({{window={}}})", lua_str(args)),
+        "focuscurrentorlast" => "hl.dsp.focus({last=true})".into(),
+        "fullscreen" => {
+            let mode = if rest.trim() == "1" { "maximized" } else { "fullscreen" };
+            format!("hl.dsp.window.fullscreen({{mode=\"{mode}\", action=\"toggle\"{w}}})")
+        }
+        "submap" => format!("hl.dsp.submap({})", lua_str(args)),
+        "setfloating" => format!("hl.dsp.window.float({{action=\"enable\"{w}}})"),
+        "settiled" => format!("hl.dsp.window.float({{action=\"disable\"{w}}})"),
+        "togglefloating" => format!("hl.dsp.window.float({{action=\"toggle\"{w}}})"),
+        "centerwindow" => format!("hl.dsp.window.center({{{}}})", w.trim_start_matches(", ")),
+        "closewindow" => format!("hl.dsp.window.close({{{}}})", w.trim_start_matches(", ")),
+        "alterzorder" => format!("hl.dsp.window.alter_zorder({{mode={}{w}}})", lua_str(rest.trim())),
+        "movewindowpixel" | "resizewindowpixel" => {
+            let (exact, xy) = match rest.trim().strip_prefix("exact") { Some(r) => (true, r), None => (false, rest) };
+            let mut it = xy.split_whitespace();
+            let (x, y) = (num(it.next()?)?, num(it.next()?)?);
+            let f = if name == "movewindowpixel" { "move" } else { "resize" };
+            format!("hl.dsp.window.{f}({{x={x}, y={y}, relative={}{w}}})", !exact)
+        }
+        "sendshortcut" => {
+            let (mods, key) = rest.split_once(',')?;
+            format!("hl.dsp.send_shortcut({{mods={}, key={}{w}}})", lua_str(mods.trim()), lua_str(key.trim()))
+        }
+        _ => return None,
+    })
+}
+
+/// Dispatchers as one Lua chunk for `hyprctl eval`. Each runs on its own (like `--batch`, one
+/// failure doesn't stop the rest), and the chunk fails if any did. None if one can't be translated.
+pub fn lua_batch(cmds: &[String]) -> Option<String> {
+    let mut o = String::from("local errs = {}\n");
+    for c in cmds {
+        let Some(d) = lua_dispatch(c) else { log::warn!("hyprctl: no Lua form for dispatcher '{c}'"); return None };
+        o.push_str(&format!("do local ok, e = pcall(function() return hl.dispatch({d}) end) if not ok then errs[#errs + 1] = tostring(e) end end\n"));
+    }
+    o.push_str("if #errs > 0 then error(table.concat(errs, \"; \")) end");
+    Some(o)
+}
+
+/// `SUPER CTRL, M` (hyprlang bind keys) → `SUPER + CTRL + M`.
+pub fn lua_keys(keys: &str) -> String {
+    let (mods, key) = keys.split_once(',').unwrap_or(("", keys));
+    mods.split_whitespace().chain(std::iter::once(key.trim())).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" + ")
+}
+
+/// The `keyword` lines wsm sets (`bind K, exec, CMD`, `bindm MODS, mouse:272, movewindow`,
+/// `submap NAME` ... `submap reset`) as one Lua chunk. Binds are kept in a global table and removed
+/// before being added again, so a restarted agent doesn't stack copies.
+pub fn lua_binds(lines: &[String]) -> Option<String> {
+    let mut o = String::from(
+        "WSM_BINDS = WSM_BINDS or {}\n\
+         for _, b in ipairs(WSM_BINDS) do pcall(function() b:remove() end) end\n\
+         WSM_BINDS = {}\n\
+         local function add(b) WSM_BINDS[#WSM_BINDS + 1] = b end\n");
+    let mut in_submap = false;
+    for l in lines {
+        let l = l.trim();
+        let (kw, rest) = l.split_once(char::is_whitespace).map(|(k, r)| (k, r.trim())).unwrap_or((l, ""));
+        match kw {
+            "submap" if rest == "reset" => { if in_submap { o.push_str("end)\n"); in_submap = false; } }
+            "submap" => {
+                if in_submap { o.push_str("end)\n"); }
+                // Two arguments: binds stay in the submap until it is left on purpose.
+                o.push_str(&format!("hl.define_submap({}, function()\n", lua_str(rest)));
+                in_submap = true;
+            }
+            "bind" => {
+                let mut p = rest.splitn(4, ',');
+                let (mods, key, disp, arg) = (p.next()?, p.next()?, p.next()?.trim(), p.next().unwrap_or("").trim());
+                let d = lua_dispatch(&format!("{disp} {arg}"))?;
+                o.push_str(&format!("add(hl.bind({}, {d}, {{description = \"wsm\"}}))\n", lua_str(&lua_keys(&format!("{mods},{key}")))));
+            }
+            "bindm" => {
+                let mut p = rest.splitn(3, ',');
+                let (mods, key, disp) = (p.next()?, p.next()?, p.next()?.trim());
+                let d = match disp { "movewindow" => "hl.dsp.window.drag()", "resizewindow" => "hl.dsp.window.resize()", _ => return None };
+                o.push_str(&format!("add(hl.bind({}, {d}, {{mouse = true, description = \"wsm\"}}))\n", lua_str(&lua_keys(&format!("{mods},{key}")))));
+            }
+            _ => { log::warn!("hyprctl: no Lua form for keyword '{l}'"); return None; }
+        }
+    }
+    if in_submap { o.push_str("end)\n"); }
+    Some(o)
+}
+
 #[derive(Debug, Clone)]
 pub struct Window {
     pub address: String,
@@ -129,7 +285,11 @@ pub fn wait_window(pid: u32, limit: Duration) -> Option<Window> {
 
 /// Run dispatchers in one hyprctl call (one IPC round trip, applied atomically from our side).
 pub fn batch(cmds: &[String]) -> bool {
-    let ok = hyprctl(&["--batch", &cmds.iter().map(|c| format!("dispatch {c}")).collect::<Vec<_>>().join(" ; ")]).is_some();
+    if cmds.is_empty() { return true; }
+    let ok = match dialect() {
+        Dialect::Lua => lua_batch(cmds).and_then(|chunk| hyprctl(&["eval", &chunk])).is_some(),
+        Dialect::Legacy => hyprctl(&["--batch", &cmds.iter().map(|c| format!("dispatch {c}")).collect::<Vec<_>>().join(" ; ")]).is_some(),
+    };
     if ok { log::debug!("hyprctl: {}", cmds.join(" ; ")); } else { log::warn!("hyprctl failed: {}", cmds.join(" ; ")); }
     ok
 }
@@ -187,7 +347,10 @@ pub fn active_window() -> Option<String> {
 
 /// `hyprctl keyword ...` lines in one call (binds, submaps).
 pub fn keywords(lines: &[String]) -> bool {
-    let ok = hyprctl(&["--batch", &lines.iter().map(|l| format!("keyword {l}")).collect::<Vec<_>>().join(" ; ")]).is_some();
+    let ok = match dialect() {
+        Dialect::Lua => lua_binds(lines).and_then(|chunk| hyprctl(&["eval", &chunk])).is_some(),
+        Dialect::Legacy => hyprctl(&["--batch", &lines.iter().map(|l| format!("keyword {l}")).collect::<Vec<_>>().join(" ; ")]).is_some(),
+    };
     if !ok { log::warn!("hyprctl keyword failed: {}", lines.join(" ; ")); }
     ok
 }
@@ -215,10 +378,15 @@ pub fn focused_area() -> Option<(i32, i32, i32, i32)> {
     Some((m["x"].as_i64()? as i32 + r(0), m["y"].as_i64()? as i32 + r(1), w - r(0) - r(2), h - r(1) - r(3)))
 }
 
-/// Physical size and refresh rate of the focused monitor.
+/// Physical size and refresh rate of the monitor the guest desktop is for: `monitor` in
+/// config.toml when that output exists, else the focused one.
 pub fn focused_monitor() -> Option<(u32, u32, f64)> {
     let mons = json(&["monitors", "-j"])?;
-    let m = mons.as_array()?.iter().find(|m| m["focused"].as_bool() == Some(true)).or(mons.as_array()?.first())?;
+    let want = crate::config::load().monitor;
+    let a = mons.as_array()?;
+    let m = a.iter().find(|m| !want.is_empty() && m["name"].as_str() == Some(want.as_str()))
+        .or_else(|| a.iter().find(|m| m["focused"].as_bool() == Some(true)))
+        .or(a.first())?;
     Some((m["width"].as_u64()? as u32, m["height"].as_u64()? as u32, m["refreshRate"].as_f64().unwrap_or(60.0)))
 }
 
@@ -253,6 +421,72 @@ mod tests {
         let i = instance_in(&dir.join("hypr")).unwrap();
         assert_eq!((i.signature.as_str(), i.wl_socket.as_deref(), i.discovered), ("live_sig", Some("wayland-1"), true));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lua_dispatchers() {
+        let t = |c: &str| lua_dispatch(c).unwrap();
+        assert_eq!(t("movetoworkspacesilent special:wsm,address:0x1"), r#"hl.dsp.window.move({workspace="special:wsm", follow=false, window="address:0x1"})"#);
+        assert_eq!(t("movetoworkspace 2,address:0x1"), r#"hl.dsp.window.move({workspace="2", follow=true, window="address:0x1"})"#);
+        assert_eq!(t("movetoworkspacesilent name:macOS,address:0x1"), r#"hl.dsp.window.move({workspace="name:macOS", follow=false, window="address:0x1"})"#);
+        assert_eq!(t("focuswindow address:0x1"), r#"hl.dsp.focus({window="address:0x1"})"#);
+        assert_eq!(t("workspace name:macOS"), r#"hl.dsp.focus({workspace="name:macOS"})"#);
+        assert_eq!(t("fullscreen 0"), r#"hl.dsp.window.fullscreen({mode="fullscreen", action="toggle"})"#);
+        assert_eq!(t("submap wsm-macos"), r#"hl.dsp.submap("wsm-macos")"#);
+        assert_eq!(t("submap reset"), r#"hl.dsp.submap("reset")"#);
+        assert_eq!(t("setfloating address:0x1"), r#"hl.dsp.window.float({action="enable", window="address:0x1"})"#);
+        assert_eq!(t("settiled address:0x1"), r#"hl.dsp.window.float({action="disable", window="address:0x1"})"#);
+        assert_eq!(t("centerwindow address:0x1"), r#"hl.dsp.window.center({window="address:0x1"})"#);
+        assert_eq!(t("closewindow address:0x1"), r#"hl.dsp.window.close({window="address:0x1"})"#);
+        assert_eq!(t("alterzorder top,address:0x1"), r#"hl.dsp.window.alter_zorder({mode="top", window="address:0x1"})"#);
+        assert_eq!(t("movewindowpixel exact 1900 12,address:0x1"), r#"hl.dsp.window.move({x=1900, y=12, relative=false, window="address:0x1"})"#);
+        assert_eq!(t("resizewindowpixel exact 800 600,address:0x1"), r#"hl.dsp.window.resize({x=800, y=600, relative=false, window="address:0x1"})"#);
+        assert_eq!(t("focuscurrentorlast"), "hl.dsp.focus({last=true})");
+        assert_eq!(t("exit"), "hl.dsp.exit()");
+        assert_eq!(t("sendshortcut CTRL SHIFT,c,address:0x1"), r#"hl.dsp.send_shortcut({mods="CTRL SHIFT", key="c", window="address:0x1"})"#);
+        assert_eq!(t("sendshortcut ,Return,address:0x1"), r#"hl.dsp.send_shortcut({mods="", key="Return", window="address:0x1"})"#);
+        // Commands keep commas, semicolons and quotes.
+        assert_eq!(t(r#"exec /usr/bin/wsm open "a b"; x,y"#), r#"hl.dsp.exec_cmd("/usr/bin/wsm open \"a b\"; x,y")"#);
+        assert!(lua_dispatch("bogusdispatcher x").is_none());
+        assert!(lua_dispatch("movewindowpixel exact a b,address:0x1").is_none());
+    }
+
+    #[test]
+    fn lua_strings() {
+        assert_eq!(lua_str(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert_eq!(lua_str("x\ny\u{1}"), "\"x\\ny\\1\"");
+    }
+
+    #[test]
+    fn lua_batches() {
+        let b = lua_batch(&["focuswindow address:0x1".into(), "exec a; b".into()]).unwrap();
+        assert!(b.contains(r#"hl.dispatch(hl.dsp.focus({window="address:0x1"}))"#));
+        assert!(b.contains(r#"hl.dispatch(hl.dsp.exec_cmd("a; b"))"#));
+        assert_eq!(b.matches("pcall").count(), 2);
+        assert!(lua_batch(&["nope".into()]).is_none());
+    }
+
+    #[test]
+    fn lua_bind_chunk() {
+        assert_eq!(lua_keys("SUPER CTRL, M"), "SUPER + CTRL + M");
+        assert_eq!(lua_keys("SUPER, A"), "SUPER + A");
+        assert_eq!(lua_keys(", F12"), "F12");
+        let c = lua_binds(&[
+            "bind SUPER CTRL, M, exec, /usr/bin/wsm mode toggle".into(),
+            "submap wsm-macos".into(),
+            "bind SUPER CTRL, M, exec, /usr/bin/wsm mode toggle".into(),
+            "bindm SUPER CTRL, mouse:272, movewindow".into(),
+            "bindm SUPER CTRL, mouse:273, resizewindow".into(),
+            "submap reset".into(),
+        ]).unwrap();
+        assert!(c.starts_with("WSM_BINDS = WSM_BINDS or {}"));
+        assert!(c.contains(r#"add(hl.bind("SUPER + CTRL + M", hl.dsp.exec_cmd("/usr/bin/wsm mode toggle"), {description = "wsm"}))"#));
+        assert!(c.contains(r#"hl.define_submap("wsm-macos", function()"#));
+        assert!(c.contains(r#"add(hl.bind("SUPER + CTRL + mouse:272", hl.dsp.window.drag(), {mouse = true, description = "wsm"}))"#));
+        assert!(c.contains(r#"hl.dsp.window.resize(), {mouse = true"#));
+        assert_eq!(c.matches("define_submap").count(), 1);
+        assert_eq!(c.matches("end)\n").count(), 1);
+        assert!(lua_binds(&["windowrulev2 float, class:x".into()]).is_none());
     }
 
     #[test]
