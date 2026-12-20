@@ -19,7 +19,10 @@ Defaults on Linux:
 - **Desktop size** = your monitor's size. Panels above about 6 MP (4K, 5120x1440) get exactly half in
   each direction, which scales a crisp 2:1. Override with `wsm create --resolution 2560x1440`.
 - **RAM** = 6 GiB on hosts with 14 GiB or more (4 GiB otherwise); `--ram` overrides.
-- **vCPUs** = half your threads, capped at 8 (8 on a Ryzen 7 7800X3D).
+- **vCPUs** = physical cores minus 2 (6 on an 8-core Ryzen 7 7800X3D), each pinned to its own core;
+  QEMU's own threads get the other two. `--vcpus` overrides (pinning is skipped when no core is left).
+- **macOS UI tuning**: the first `wsm gui start` runs `wsm tune` once (transparency, motion and
+  window animations off, no display sleep, Spotlight indexing off). `wsm tune --undo` reverts it.
 
 ## How it works
 
@@ -35,6 +38,55 @@ Inside the window:
 - Text clipboard syncs both ways (`wsm clip sync` runs in the background; `wsm clip push` / `pull`
   do it once). It needs the guest user's session to be logged in on the desktop.
 - Closing the window is disabled (`window-close=off`), so a stray close never kills macOS.
+
+## macOS apps as Hyprland windows (`wsm gui apps`)
+
+`wsm gui apps` hides the desktop and gives every macOS window its own Hyprland window instead,
+tiled, floated and moved between workspaces like any Linux app. Each one is labelled
+`wsm.macos.<app>` (Safari is `wsm.macos.safari`), and the menu bar is a window of its own.
+
+- Window positions come from macOS (`CGWindowListCopyWindowInfo`, polled every 50 ms over SSH);
+  pixels come from QEMU's VNC socket. Each host window shows only its own part of the screen, and
+  parts covered by another macOS window are left untouched.
+- Menus and popups appear inside the window that owns them.
+- Clicking a window raises the macOS app underneath it. Keys go to the frontmost macOS app.
+  Closing a host window sends Cmd+W.
+- `wsm gui start` brings back the whole desktop; `wsm gui stop` hides both.
+
+macOS decides window sizes, so float these windows rather than tiling them:
+
+```ini
+windowrulev2 = float, class:^(wsm\.macos\.)
+windowrulev2 = noborder, class:^(wsm\.macos\.)
+```
+
+**Frame rate.** Stock QEMU's VNC server refreshes at most ~33 times a second, which caps this mode
+at ~33 fps (the full-desktop window isn't affected). A ~30-line patch lifts that cap. It ships with
+wsm, and this script builds your installed QEMU version with it:
+
+```sh
+sudo pacman -S --needed base-devel meson ninja python glib2 pixman gtk3 libepoxy libslirp
+/usr/share/wsm/qemu-wsm/build.sh     # (from a checkout: packaging/arch/qemu-wsm/build.sh)
+wsm stop mac && wsm --name mac gui apps
+```
+
+Only `qemu-system-x86_64` is replaced, installed into `~/.local/share/wsm/runtime/qemu/`. Nothing
+under `/usr` changes, and `build.sh --uninstall` removes it. wsmd then sets the refresh rate from
+your monitor (`WSM_REFRESH_HZ=165` overrides it). With a guest that redraws the full screen
+non-stop, this measured **32.8 fps stock and 142-167 fps patched**, through the same client.
+`wsm doctor` shows which QEMU you have.
+
+## Linux windows inside macOS (`wsm linux-window`)
+
+```sh
+wsm linux-window firefox          # by class, title or address (hyprctl clients)
+wsm linux-window --stop
+```
+
+The Linux window is captured with Hyprland's toplevel-export protocol and streamed as MJPEG into a
+Safari window in macOS (`http://10.0.2.2:<port>/<random token>/`; the server listens on the host's loopback, and the guest reaches it through QEMU's NAT).
+Keys typed there go back to the Linux window, with Cmd mapped to Ctrl. Limits: keyboard only (no
+mouse yet), JPEG quality, 30 fps by default (`--fps`).
 
 ## hyprland.conf
 
@@ -56,10 +108,9 @@ submap = reset
 Use a numbered workspace instead of the named one with `wsm gui start -w 2`, or set
 `WSM_WORKSPACE=2` in your environment.
 
-If wsmd runs as a systemd user service, the service needs the session's Wayland variables. Most
-Hyprland setups already have this line:
-`exec-once = dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE`.
-Otherwise let `wsm` start wsmd on demand from a terminal inside Hyprland.
+If wsmd runs as a systemd user service (started before or without your Hyprland session), it finds
+the running Hyprland instance itself through `$XDG_RUNTIME_DIR/hypr/*/hyprland.lock` and opens the
+QEMU window inside it. No `dbus-update-activation-environment` line is needed.
 
 ## Performance: what to expect, and the one fix that matters
 
@@ -70,11 +121,13 @@ can:
 
 | Layer | What WSM does |
 |---|---|
-| Display | QEMU GTK window, redrawn at the monitor's refresh rate. VNC would cap at ~33 Hz: QEMU's VNC refresh interval is fixed at build time. |
-| Framebuffer copies | None between processes: the frame goes from guest RAM straight into the window. |
+| Display (desktop) | QEMU GTK window, redrawn at the monitor's refresh rate. |
+| Display (per-app) | VNC at the monitor's refresh rate with the patched QEMU (stock: ~33 Hz). Only damaged rows are copied, and only the visible parts of each window; the Wayland commit waits for the compositor's frame callback, so hidden windows cost nothing. |
+| Framebuffer copies | Desktop mode: none between processes, the frame goes from guest RAM straight into the window. |
 | Resolution | Matched to the monitor, or exactly half on huge panels: fewer pixels for the CPU to draw. |
-| CPU | KVM, 8 vCPUs, guest RAM on transparent hugepages (`wsm doctor` checks the setting). |
-| Optional | `WSM_GTK_GL=1` presents frames through OpenGL/EGL (less CPU on large windows; try it on your driver). |
+| CPU | KVM; vCPUs pinned one per physical core, with QEMU's display and I/O threads on the remaining cores; invariant TSC on instances that can't be suspended; guest RAM on transparent hugepages (`wsm doctor` checks the setting). |
+| Guest | `wsm tune`: transparency, motion and window animations off. These are the effects that cost most without a GPU. |
+| Optional | `WSM_GTK_GL=1` presents frames through OpenGL/EGL (less CPU on large windows; try it on your driver). `WSM_PIN=0` turns pinning off. |
 
 Even with all of that, **software-rendered macOS is not a real machine**. Typing, terminals,
 editors, browsing and Xcode builds are fine. Window animations, Mission Control, Liquid Glass
@@ -125,4 +178,7 @@ shuts them down cleanly and the next start cold-boots (about 25 s).
 | Cmd shortcuts trigger Hyprland | Use the `macos` submap (Super+Escape) |
 | Clipboard doesn't sync | `wsm gui status`; it needs `wl-clipboard` and a logged-in desktop session in macOS |
 | Panic at boot right after OpenCore | `kvm.ignore_msrs=1` missing (`wsm doctor`). On AMD, try `WSM_OC_VARIANT=amd` |
-| Desktop stutters | Smaller `--resolution`, check transparent hugepages in `wsm doctor`, close other heavy apps; see Performance |
+| Desktop stutters | `wsm tune`, smaller `--resolution`, check transparent hugepages in `wsm doctor`, close other heavy apps; see Performance |
+| `gui apps` windows feel ~30 fps | Stock QEMU: build the patched one (see "Frame rate" above); `wsm doctor` shows "per-app windows" |
+| `gui apps` windows are stretched or tiled | Add the `float` window rule above |
+| Linux window doesn't show in macOS | It needs Hyprland's toplevel-export protocol and a logged-in macOS desktop session (Safari opens there); the log is `~/.local/share/wsm/instances/<name>/logs/linux-window-<class>.log` |

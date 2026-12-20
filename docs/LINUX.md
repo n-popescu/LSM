@@ -96,3 +96,9 @@ OVMF, the accelerator, QMP and the migration stream before a 1-18 GB base is inv
   the setting.
 - Keep instances on a local SSD filesystem (ext4, xfs, or btrfs with `chattr +C` on
   `~/.local/share/wsm/instances` to disable copy-on-write for the qcow2 files).
+- vCPU threads are pinned one per physical core (highest cores first), and QEMU's other threads go
+  to the cores left over (`WSM_PIN=0` turns this off). Instances that can't be suspended (PCI
+  passthrough) get `+invtsc`, a stable clocksource for macOS.
+- Per-app windows (`wsm gui apps`) go through QEMU's VNC server, which stock QEMU caps at ~33 Hz.
+  `packaging/arch/qemu-wsm/build.sh` builds a patched `qemu-system-x86_64` into wsm's runtime
+  directory; see [HYPRLAND.md](HYPRLAND.md#macos-apps-as-hyprland-windows-wsm-gui-apps).
