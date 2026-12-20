@@ -278,13 +278,18 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     p("-accel"); p(&host_accel(&m.accel));
     // Invariant TSC gives macOS a stable, cheap clocksource (smoother timing), but QEMU refuses to
     // migrate a VM that has it: only for instances that can't be suspended anyway.
+    // Without the CPUID hypervisor bit: macOS that sees it (kern.hv_vmm_present) signs in to Apple
+    // Account through Apple's own virtual machine attestation (AppleVirtualPlatform), which QEMU
+    // cannot give, and sign-in fails with "verification failed" (akd: DeviceIdentity not
+    // available, AKAnisetteError -8008) whatever the serial.
+    let hide = if cfg!(target_os = "linux") { ",-hypervisor" } else { "" };
     if reims {
         // vmware-cpuid-freq hands macOS the TSC frequency directly (upstream's measured setup).
-        p("-cpu"); p(&format!("{CPU_MODEL},+invtsc,vmware-cpuid-freq=on"));
+        p("-cpu"); p(&format!("{CPU_MODEL}{hide},+invtsc,vmware-cpuid-freq=on"));
     } else if m.unsuspendable() && !cfg!(windows) {
-        p("-cpu"); p(&format!("{CPU_MODEL},+invtsc"));
+        p("-cpu"); p(&format!("{CPU_MODEL}{hide},+invtsc"));
     } else {
-        p("-cpu"); p(CPU_MODEL);
+        p("-cpu"); p(&format!("{CPU_MODEL}{hide}"));
     }
     p("-smp"); p(&format!("{n},sockets=1,cores={n},threads=1", n = m.vcpus));
     p("-m"); p(&format!("{}M", m.ram_mib));
@@ -644,6 +649,7 @@ mod tests {
         assert!(has("-vnc", "unix:C:/w/instances/default/vnc.sock"), "coherence and the viewer read the VNC socket");
         assert!(has("-L", "C:/rt/reims/share/qemu"), "reims-vgpu's QEMU uses its own firmware dir");
         assert!(a.iter().any(|x| x.ends_with(",+invtsc,vmware-cpuid-freq=on")));
+        if cfg!(target_os = "linux") { assert!(a.iter().any(|x| x.contains(",enforce,-hypervisor,")), "macOS must not see a hypervisor"); }
         assert!(a.iter().any(|x| x.contains("speed=16,width=32") && !x.contains("x-speed")));
         assert!(!a.iter().any(|x| x.contains("VGA")));
         assert_eq!(rt.for_instance(&m).qemu(), Path::new("C:/rt/reims/bin/qemu-system-x86_64"));
