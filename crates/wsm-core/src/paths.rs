@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 /// Runtime root: `WSM_HOME` (dev workspace and tests); else the directory of an installed package
 /// (`package-manifest.json` next to wsm.exe/wsmd.exe), so a copy extracted anywhere is self-contained;
-/// else `%LOCALAPPDATA%\wsm`.
+/// else `%LOCALAPPDATA%\wsm` on Windows, `$XDG_DATA_HOME/wsm` (default `~/.local/share/wsm`) on Unix.
 pub fn home() -> Result<PathBuf> {
     if let Some(h) = std::env::var_os("WSM_HOME") {
         return Ok(PathBuf::from(h));
@@ -12,8 +12,19 @@ pub fn home() -> Result<PathBuf> {
         && dir.join("package-manifest.json").is_file() {
         return Ok(dir);
     }
-    let base = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
-    Ok(PathBuf::from(base).join("wsm"))
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
+        Ok(PathBuf::from(base).join("wsm"))
+    }
+    #[cfg(not(windows))]
+    {
+        let base = match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            Some(d) => PathBuf::from(d),
+            None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local").join("share"),
+        };
+        Ok(base.join("wsm"))
+    }
 }
 
 pub struct InstanceDirs {

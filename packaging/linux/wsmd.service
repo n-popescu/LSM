@@ -1,0 +1,18 @@
+# Optional: `wsm` starts wsmd on demand. Enable this to keep it supervised by systemd instead:
+#   systemctl --user enable --now wsmd
+[Unit]
+Description=wsm background service (macOS VM manager)
+Documentation=file:///usr/share/doc/wsm/LINUX.md
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/wsmd
+Restart=on-failure
+# wsmd suspends instances itself on idle; give a running `wsm stop` time to finish on logout.
+TimeoutStopSec=60
+# QEMU children live in their own process groups; keep them when wsmd restarts.
+KillMode=process
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

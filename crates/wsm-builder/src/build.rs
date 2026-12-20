@@ -14,7 +14,7 @@
 //! here is a throwaway with a fixed builder identity.
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use wsm_core::afunix::Sock;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -202,7 +202,7 @@ impl Vm {
         let mut p = |s: &str| a.push(s.to_string());
         p("-L"); p(&fwd(&rt.bios_dir()));
         p("-name"); p(&format!("wsm-build-{tag}"));
-        p("-machine"); p("q35"); p("-accel"); p("whpx,hyperv=off");
+        p("-machine"); p("q35"); p("-accel"); p(&provider::host_accel(""));
         p("-cpu"); p(provider::CPU_MODEL);
         p("-smp"); p(&format!("{VCPUS},sockets=1,cores={VCPUS},threads=1")); p("-m"); p(&format!("{RAM_MIB}M"));
         for g in ["ICH9-LPC.disable_s3=1", "ICH9-LPC.disable_s4=1"] { p("-global"); p(g); }
@@ -235,6 +235,11 @@ impl Vm {
         {
             use std::os::windows::process::CommandExt;
             c.creation_flags(0x0800_0000 | 0x0000_0200);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            c.env("TMPDIR", &run).process_group(0);
         }
         let child = c.spawn().context("starting QEMU")?;
         let con = Console::connect(&ser, &run.join("serial.log"))?;
@@ -278,7 +283,7 @@ impl Drop for Vm {
 /// arrived after a mark, so an old match can't satisfy a new wait.
 struct Console {
     buf: Arc<Mutex<Vec<u8>>>,
-    w: TcpStream,
+    w: Sock,
 }
 
 impl Console {

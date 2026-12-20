@@ -110,6 +110,12 @@ impl Manager {
         if !self.rt.missing().is_empty() {
             bail!("runtime incomplete, missing: {:?}", self.rt.missing());
         }
+        // The paravirtual GPU is reims-vgpu's device, built into WSM's Windows QEMU. A distribution
+        // QEMU on Linux doesn't have it: fail now rather than at first boot.
+        if gpu && !cfg!(windows) && !hostinfo::qemu_has_device(&self.rt.qemu(), "apple-gfx-pci") {
+            bail!("the GPU profile needs a QEMU with reims-vgpu's apple-gfx-pci device ({} has none); \
+                create a core instance (without --gpu) on this host", self.rt.qemu().display());
+        }
         std::fs::create_dir_all(d.logs())?;
         ssh::restrict_to_owner(&d.root);
         progress("creating overlay disk");
@@ -313,7 +319,8 @@ impl Manager {
             while t0.elapsed() < limit {
                 if ssh::ready(&t) { ssh_s = Some(t0.elapsed().as_secs_f64()); break; }
                 if provider::running_pid(&d).is_none() { bail!("QEMU exited during boot; see {}", d.logs().join("qemu.err.log").display()); }
-                std::thread::sleep(Duration::from_millis(250));
+                // ssh::ready gates on a cheap banner read, so a short pause only trims the tail latency.
+                std::thread::sleep(Duration::from_millis(100));
             }
             if ssh_s.is_none() { bail!("SSH did not come up within {limit:?}"); }
             if let Some(pid) = provider::running_pid(&d) {
@@ -393,7 +400,8 @@ impl Manager {
         if let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(3)) { let _ = q.execute("quit", json!({})); }
         let t = Instant::now();
         while provider::pid_alive(pid) && t.elapsed() < Duration::from_secs(8) {
-            std::thread::sleep(Duration::from_millis(100));
+            // pid_alive is a /proc read (Linux) or OpenProcess (Windows): cheap enough to poll tightly.
+            std::thread::sleep(Duration::from_millis(20));
         }
         // `quit` can leave a GPU-rail QEMU alive (round 2); this is our own recorded PID, never a name match.
         if provider::pid_alive(pid) { provider::kill(pid); }

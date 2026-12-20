@@ -13,11 +13,22 @@ pub fn hidden(cmd: &mut Command) -> &mut Command {
 }
 
 /// OpenSSH client shipped with Windows 11 (System32\OpenSSH), else PATH.
+#[cfg(unix)]
+pub fn ssh_exe(name: &str) -> PathBuf {
+    crate::hostinfo::which(name).unwrap_or_else(|| PathBuf::from(name))
+}
+
+#[cfg(windows)]
 pub fn ssh_exe(name: &str) -> PathBuf {
     let sys = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
     let p = sys.join("System32").join("OpenSSH").join(format!("{name}.exe"));
     if p.exists() { p } else { PathBuf::from(name) }
 }
+
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
 
 pub struct Target<'a> {
     pub user: &'a str,
@@ -28,7 +39,7 @@ pub struct Target<'a> {
 fn common(t: &Target, port_flag: &str) -> Vec<String> {
     vec![
         "-i".into(), t.key.display().to_string(), port_flag.into(), t.port.to_string(),
-        "-o".into(), "StrictHostKeyChecking=no".into(), "-o".into(), "UserKnownHostsFile=NUL".into(),
+        "-o".into(), "StrictHostKeyChecking=no".into(), "-o".into(), format!("UserKnownHostsFile={NULL_DEVICE}"),
         "-o".into(), "LogLevel=ERROR".into(), "-o".into(), "BatchMode=yes".into(),
         "-o".into(), "ConnectTimeout=10".into(),
     ]
@@ -131,8 +142,17 @@ pub fn banner(port: u16) -> bool {
     s.read_exact(&mut b).is_ok() && &b == b"SSH-"
 }
 
+/// Unix: owner-only mode bits (0700 for a directory, 0600 for a file).
+#[cfg(unix)]
+pub fn restrict_to_owner(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if path.is_dir() { 0o700 } else { 0o600 };
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
 /// Replace `path`'s ACL with full control for the current user and SYSTEM only (no inheritance from
 /// above). For a directory the grant is inherited by everything inside it.
+#[cfg(windows)]
 pub fn restrict_to_owner(path: &Path) {
     let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
         (Ok(d), Ok(u)) => format!("{d}\\{u}"),
@@ -147,7 +167,7 @@ pub fn restrict_to_owner(path: &Path) {
     let _ = hidden(&mut c).status();
 }
 
-/// OpenSSH on Windows refuses a private key readable by anyone else.
+/// OpenSSH refuses a private key readable by anyone else.
 pub fn secure_key(key: &Path) {
     restrict_to_owner(key);
 }

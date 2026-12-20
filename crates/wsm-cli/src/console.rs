@@ -19,6 +19,17 @@ mod sys {
 struct RawMode {
     #[cfg(windows)]
     saved: Vec<(isize, u32)>,
+    /// `stty -g` of the controlling terminal, restored on drop.
+    #[cfg(unix)]
+    saved: Option<String>,
+}
+
+/// Unix raw mode through stty(1) (coreutils): no libc/termios binding needed for one call site.
+#[cfg(unix)]
+fn stty(args: &[&str]) -> Option<String> {
+    let tty = std::fs::File::open("/dev/tty").ok()?;
+    let o = std::process::Command::new("stty").args(args).stdin(tty).stderr(std::process::Stdio::null()).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 impl RawMode {
@@ -40,13 +51,24 @@ impl RawMode {
             }
             RawMode { saved }
         }
-        #[cfg(not(windows))]
-        RawMode {}
+        #[cfg(unix)]
+        {
+            let saved = stty(&["-g"]);
+            if saved.is_some() {
+                // Bytes straight through: no line editing, echo or signal keys (Ctrl-C goes to the guest).
+                stty(&["raw", "-echo"]);
+            }
+            RawMode { saved }
+        }
     }
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(s) = &self.saved {
+            stty(&[s]);
+        }
         #[cfg(windows)]
         unsafe {
             for (h, m) in &self.saved {
@@ -110,7 +132,7 @@ pub fn attach(f: wsm_core::ipc::Stream, switch: Option<(String, u16, PathBuf)>) 
                 if b.contains(&0x1d) {
                     break; // Ctrl-]
                 }
-                // The serial tty expects CR for Enter; the console already sends CR.
+                // The serial tty expects CR for Enter; the console (Windows, or a raw Unix tty) sends CR.
                 let _ = wr.write_all(&b);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}

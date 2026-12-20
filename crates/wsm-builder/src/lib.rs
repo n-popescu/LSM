@@ -111,7 +111,7 @@ fn import_one(src: &str, bases_dir: &Path, expect: Option<&str>, qemu_img: &Path
     let remote = src.starts_with("http://") || src.starts_with("https://");
     if remote {
         if expected.is_none() {
-            let o = Command::new("curl.exe").args(["-fsL", "--connect-timeout", "20", "--max-time", "60", &format!("{src}.sha256")]).output()?;
+            let o = Command::new(CURL).args(["-fsL", "--connect-timeout", "20", "--max-time", "60", &format!("{src}.sha256")]).output()?;
             if o.status.success() {
                 expected = String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(str::to_lowercase);
             }
@@ -144,7 +144,7 @@ fn import_one(src: &str, bases_dir: &Path, expect: Option<&str>, qemu_img: &Path
         }
     }
     if remote {
-        let st = Command::new("curl.exe").args(["-fL", "--retry", "3", "--connect-timeout", "20", "-o"]).arg(&staged).arg(src).status()?;
+        let st = Command::new(CURL).args(["-fL", "--retry", "3", "--connect-timeout", "20", "-o"]).arg(&staged).arg(src).status()?;
         anyhow::ensure!(st.success(), "download failed");
     } else {
         std::fs::copy(src, &staged).with_context(|| format!("copying {src}"))?;
@@ -180,6 +180,9 @@ fn import_one(src: &str, bases_dir: &Path, expect: Option<&str>, qemu_img: &Path
     std::fs::write(sidecar(&dest), format!("{sum}  {}\n", dest.file_name().unwrap().to_string_lossy()))?;
     Ok(dest)
 }
+
+/// Windows 10+ ships curl.exe; Linux distributions ship curl.
+const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
 
 #[cfg(test)]
 mod tests {

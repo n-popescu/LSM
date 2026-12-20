@@ -138,6 +138,13 @@ wsm                   # shell
 `wsm uninstall --yes` removes the runtime folder, its PATH entry and the per-user GPU preference;
 `--portable` leaves Windows settings alone.
 
+## Linux (Arch) support
+
+WSM also runs on Linux with KVM: same CLI and daemon, distribution QEMU/OVMF, Unix-socket transport,
+sshfs for `wsm mount`. Arch package: `cd packaging/arch && makepkg -si`. Headless (core/lite) instances
+only; the GPU profile needs reims-vgpu and stays Windows-only. Setup, differences and tuning:
+[docs/LINUX.md](docs/LINUX.md).
+
 ## Commands
 
 | command | does |

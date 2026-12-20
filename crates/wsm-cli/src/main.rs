@@ -1,4 +1,4 @@
-//! `wsm`: Windows Subsystem for macOS command line.
+//! `wsm`: macOS subsystem command line (Windows: WHPX; Linux: KVM).
 mod console;
 mod daemon;
 mod doctor;
@@ -14,7 +14,7 @@ use wsm_core::manifest::Manifest;
 use wsm_core::ssh::{self, Target};
 
 #[derive(Parser)]
-#[command(name = "wsm", version, about = "Windows Subsystem for macOS")]
+#[command(name = "wsm", version, about = "Run macOS in a suspendable VM: one command to a shell (WHPX on Windows, KVM on Linux)")]
 struct Cli {
     /// Instance name
     #[arg(long, short = 'n', global = true, default_value = "default")]
@@ -113,19 +113,18 @@ enum Cmd {
         #[arg(short, long)]
         recursive: bool,
     },
-    /// Map the guest home to a drive letter (built-in Windows WebDAV client; no install needed)
+    /// Map the guest home: a drive letter on Windows (WebDAV), a directory on Linux (sshfs;
+    /// default ~/wsm/<instance>)
     Mount {
-        #[arg(default_value = "W:")]
-        drive: String,
+        drive: Option<String>,
         /// Use SSHFS-Win/WinFsp instead, if installed
         #[arg(long)]
         sshfs: bool,
     },
     Unmount {
-        #[arg(default_value = "W:")]
-        drive: String,
+        drive: Option<String>,
     },
-    /// Make a Windows folder available in the guest at ~/win/<label> (WebDAV over 10.0.2.2)
+    /// Make a host folder available in the guest at ~/win/<label> (WebDAV over 10.0.2.2)
     Share {
         folder: PathBuf,
         /// Folder name in the guest (default: the Windows folder's name)
@@ -137,7 +136,7 @@ enum Cmd {
     /// Base image management
     #[command(subcommand)]
     Base(BaseCmd),
-    /// Remove %LOCALAPPDATA%\wsm and the per-user GPU preference
+    /// Remove the runtime home (all instances and bases) and, on Windows, the per-user GPU preference
     Uninstall {
         #[arg(long)]
         yes: bool,
@@ -305,11 +304,20 @@ fn run() -> Result<i32> {
             let (m, key) = target_for(name)?;
             ssh::copy(&Target { user: &m.user, port: m.ssh_port, key: &key }, &src, &dst, recursive)
         }
-        Cmd::Mount { drive, sshfs } => if sshfs { mount_sshfs(name, &drive) } else { mount_dav(name, &drive) },
+        #[cfg(windows)]
+        Cmd::Mount { drive, sshfs } => {
+            let drive = drive.unwrap_or_else(|| "W:".into());
+            if sshfs { mount_sshfs(name, &drive) } else { mount_dav(name, &drive) }
+        }
+        #[cfg(windows)]
         Cmd::Unmount { drive } => {
-            let st = std::process::Command::new("net").args(["use", &drive, "/delete", "/y"]).status()?;
+            let st = std::process::Command::new("net").args(["use", &drive.unwrap_or_else(|| "W:".into()), "/delete", "/y"]).status()?;
             Ok(st.code().unwrap_or(1))
         }
+        #[cfg(not(windows))]
+        Cmd::Mount { drive, sshfs: _ } => unix_mount(name, drive),
+        #[cfg(not(windows))]
+        Cmd::Unmount { drive } => unix_unmount(name, drive),
         Cmd::Share { folder, label } => share(name, &folder, label),
         Cmd::Unshare { label } => {
             let label = guest_label(&label);
@@ -395,6 +403,7 @@ fn shell(name: &str, serial_only: bool, ssh_only: bool) -> Result<i32> {
     rc
 }
 
+#[cfg(windows)]
 /// wsmd serves the guest home over WebDAV on loopback under a random token; Windows' own WebDAV
 /// redirector (WebClient service, started on demand for a normal user) maps it. Files above
 /// WebClient's download limit (50 MB by default) need `wsm cp`.
@@ -437,6 +446,7 @@ echo "{} -> $d""#, folder.display().to_string().replace(['"', '$', '`', '\\'], "
     pooled_exec(name, vec![script], false)
 }
 
+#[cfg(windows)]
 fn mount_sshfs(name: &str, drive: &str) -> Result<i32> {
     if !wsm_core::hostinfo::winfsp_installed() {
         bail!("WinFsp/SSHFS-Win not found. Install WinFsp and SSHFS-Win (https://winfsp.dev, https://github.com/winfsp/sshfs-win), then retry. `wsm cp` works without them.");
@@ -506,6 +516,67 @@ fn newest(home: &std::path::Path) -> Result<PathBuf> {
     v.last().map(|e| e.path()).context("no base image installed")
 }
 
+/// Linux: the guest home over sshfs (FUSE, no root), using the instance's own key.
+#[cfg(not(windows))]
+fn default_mountpoint(name: &str) -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join("wsm").join(name))
+}
+
+#[cfg(not(windows))]
+fn unix_mount(name: &str, dir: Option<String>) -> Result<i32> {
+    let sshfs = wsm_core::hostinfo::which("sshfs").context("sshfs not found: `sudo pacman -S sshfs` (`wsm cp` works without it)")?;
+    let dir = match dir { Some(d) => PathBuf::from(d), None => default_mountpoint(name)? };
+    std::fs::create_dir_all(&dir)?;
+    ensure_running(name, true)?;
+    let (m, key) = target_for(name)?;
+    let st = std::process::Command::new(sshfs)
+        .arg(format!("{}@127.0.0.1:", m.user)).arg(&dir)
+        .args(["-p", &m.ssh_port.to_string(), "-o", &format!("IdentityFile={}", key.display()),
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+            "-o", "BatchMode=yes", "-o", "reconnect,ServerAliveInterval=15,ServerAliveCountMax=3",
+            // Kernel page cache + bigger requests: much faster sequential IO than the defaults.
+            "-o", "kernel_cache,auto_cache,max_conns=4",
+            "-o", &format!("fsname=wsm-{name}")])
+        .status()?;
+    if st.success() {
+        println!("{} -> {name}:~ (sshfs; `wsm unmount` to remove)", dir.display());
+    }
+    Ok(st.code().unwrap_or(1))
+}
+
+#[cfg(not(windows))]
+fn unix_unmount(name: &str, dir: Option<String>) -> Result<i32> {
+    let dir = match dir { Some(d) => PathBuf::from(d), None => default_mountpoint(name)? };
+    let tool = ["fusermount3", "fusermount"].into_iter().find_map(wsm_core::hostinfo::which);
+    let st = match tool {
+        Some(t) => std::process::Command::new(t).arg("-u").arg(&dir).status()?,
+        None => std::process::Command::new("umount").arg(&dir).status()?,
+    };
+    Ok(st.code().unwrap_or(1))
+}
+
+#[cfg(not(windows))]
+fn uninstall(yes: bool, _portable: bool) -> Result<i32> {
+    let home = paths::home()?;
+    if !yes {
+        bail!("this deletes {} including all instances and bases; re-run with --yes", home.display());
+    }
+    if let Ok(info) = wsm_core::proto::read_info(&home) {
+        if let Ok(list) = wsm_core::proto::call(&info, "list", "", json!({}), |_| {}) {
+            for n in list.data.as_array().cloned().unwrap_or_default() {
+                let _ = wsm_core::proto::call(&info, "kill", n.as_str().unwrap_or(""), json!({}), |_| {});
+            }
+        }
+        let _ = wsm_core::proto::call(&info, "quit", "", json!({}), |_| {});
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // Bases are marked read-only; Unix unlink only needs the directory writable.
+    std::fs::remove_dir_all(&home).with_context(|| format!("removing {}", home.display()))?;
+    println!("removed {} (binaries installed by pacman stay; `sudo pacman -R wsm` removes them)", home.display());
+    Ok(0)
+}
+
+#[cfg(windows)]
 fn uninstall(yes: bool, portable: bool) -> Result<i32> {
     let home = paths::home()?;
     if !yes {
@@ -548,6 +619,7 @@ fn uninstall(yes: bool, portable: bool) -> Result<i32> {
     Ok(0)
 }
 
+#[cfg(windows)]
 /// Undo install.ps1's per-user PATH entry (the only PATH change it makes).
 fn remove_from_user_path(dir: &std::path::Path) {
     let script = r"$d=[IO.Path]::GetFullPath($env:WSM_UNINSTALL_DIR).TrimEnd('\');

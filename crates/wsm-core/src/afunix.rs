@@ -6,10 +6,20 @@
 //! directory (`%LOCALAPPDATA%\wsm\instances\<name>`, owner + SYSTEM + Administrators only) is
 //! reachable only by the owner. A Winsock AF_UNIX socket is an ordinary `SOCKET`, so it's wrapped in
 //! `TcpStream` to reuse std's read/write/timeout code.
-use anyhow::{Context, Result, bail};
-use std::net::TcpStream;
+//!
+//! On Linux (and other Unix hosts) this is plain `std::os::unix::net`: the socket file is created
+//! mode 0600 inside a 0700 instance directory.
+#[cfg(windows)]
+use anyhow::{Context, bail};
+use anyhow::Result;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+/// A connected control-channel stream (QMP, serial, migration).
+#[cfg(windows)]
+pub type Sock = std::net::TcpStream;
+#[cfg(unix)]
+pub type Sock = std::os::unix::net::UnixStream;
 
 #[cfg(windows)]
 mod sys {
@@ -64,14 +74,14 @@ fn new_socket() -> Result<sys::Socket> {
 }
 
 #[cfg(windows)]
-fn wrap(s: sys::Socket) -> TcpStream {
+fn wrap(s: sys::Socket) -> Sock {
     use std::os::windows::io::FromRawSocket;
-    unsafe { TcpStream::from_raw_socket(s as _) }
+    unsafe { Sock::from_raw_socket(s as _) }
 }
 
 /// Connect to a listening socket file once.
 #[cfg(windows)]
-pub fn connect(path: &Path) -> Result<TcpStream> {
+pub fn connect(path: &Path) -> Result<Sock> {
     let a = addr(path)?;
     let s = new_socket()?;
     if unsafe { sys::connect(s, &a, std::mem::size_of::<sys::SockaddrUn>() as i32) } != 0 {
@@ -83,7 +93,7 @@ pub fn connect(path: &Path) -> Result<TcpStream> {
 }
 
 /// Connect, retrying until `timeout` (the server may not have created the socket yet).
-pub fn connect_retry(path: &Path, timeout: Duration) -> Result<TcpStream> {
+pub fn connect_retry(path: &Path, timeout: Duration) -> Result<Sock> {
     let t = Instant::now();
     loop {
         match connect(path) {
@@ -116,7 +126,7 @@ impl Listener {
         Ok(Listener { sock: s, path: path.to_path_buf() })
     }
 
-    pub fn accept(&self) -> Result<TcpStream> {
+    pub fn accept(&self) -> Result<Sock> {
         let mut a = sys::SockaddrUn { family: 0, path: [0; 108] };
         let mut len = std::mem::size_of::<sys::SockaddrUn>() as i32;
         let c = unsafe { sys::accept(self.sock, &mut a, &mut len) };
@@ -135,12 +145,45 @@ impl Drop for Listener {
     }
 }
 
-#[cfg(not(windows))]
-pub fn connect(path: &Path) -> Result<TcpStream> {
-    bail!("AF_UNIX transport is only implemented for Windows hosts ({})", path.display())
+#[cfg(unix)]
+pub fn connect(path: &Path) -> Result<Sock> {
+    use anyhow::Context;
+    Sock::connect(path).with_context(|| format!("connecting to {}", path.display()))
 }
 
-#[cfg(all(test, windows))]
+/// A listening socket file (mode 0600), removed again on drop.
+#[cfg(unix)]
+pub struct Listener {
+    inner: std::os::unix::net::UnixListener,
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Listener {
+    pub fn bind(path: &Path) -> Result<Self> {
+        use anyhow::Context;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::remove_file(path); // a stale file from a crash blocks bind
+        let inner = std::os::unix::net::UnixListener::bind(path)
+            .with_context(|| format!("listening on {}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Listener { inner, path: path.to_path_buf() })
+    }
+
+    pub fn accept(&self) -> Result<Sock> {
+        use anyhow::Context;
+        Ok(self.inner.accept().with_context(|| format!("accept on {}", self.path.display()))?.0)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};

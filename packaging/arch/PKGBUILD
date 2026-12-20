@@ -1,0 +1,55 @@
+# Maintainer: n-popescu
+# Build:   cd packaging/arch && makepkg -si
+# Builds the checked-out tree this PKGBUILD lives in (no network fetch of the sources).
+pkgname=wsm
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Run macOS (x86-64) in a suspendable KVM virtual machine: one command to a shell"
+arch=('x86_64')
+url="https://github.com/n-popescu/LSM"
+license=('MIT')
+depends=('qemu-system-x86' 'qemu-img' 'edk2-ovmf' 'openssh' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'perl' 'make')
+optdepends=(
+  '7zip: wsm base build / build-lite (reads the installer ISO)'
+  'sshfs: wsm mount (guest home as a local directory)'
+  'curl: wsm base import from a URL'
+  'pciutils: GPU names in wsm doctor'
+)
+install=wsm.install
+backup=('etc/modprobe.d/wsm-kvm.conf')
+options=('!lto' '!debug')
+
+_root() { cd "$startdir/../.."; }
+
+prepare() {
+  _root
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  _root
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --frozen --release --bin wsm --bin wsmd
+}
+
+check() {
+  _root
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --frozen --release
+}
+
+package() {
+  _root
+  install -Dm755 "$srcdir/target/release/wsm"  "$pkgdir/usr/bin/wsm"
+  install -Dm755 "$srcdir/target/release/wsmd" "$pkgdir/usr/bin/wsmd"
+  install -Dm644 packaging/linux/wsmd.service   "$pkgdir/usr/lib/systemd/user/wsmd.service"
+  install -Dm644 packaging/linux/wsm-kvm.conf   "$pkgdir/etc/modprobe.d/wsm-kvm.conf"
+  # OpenCore templates are not in the repository; drop them here (or in ~/.local/share/wsm/runtime/firmware).
+  install -dm755 "$pkgdir/usr/share/wsm/firmware"
+  install -Dm644 docs/LINUX.md "$pkgdir/usr/share/doc/wsm/LINUX.md"
+  install -Dm644 README.md     "$pkgdir/usr/share/doc/wsm/README.md"
+}

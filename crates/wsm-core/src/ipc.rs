@@ -1,36 +1,55 @@
-//! Per-user daemon IPC. Windows uses a local-only named pipe with owner + SYSTEM permissions.
+//! Per-user daemon IPC. Windows uses a local-only named pipe with owner + SYSTEM permissions;
+//! Unix uses an AF_UNIX socket file (mode 0600) in `$XDG_RUNTIME_DIR` (or the runtime home).
 use anyhow::Result;
+#[cfg(windows)]
 use interprocess::TryClone;
-#[cfg(not(windows))]
-use interprocess::local_socket::{self, prelude::*, GenericNamespaced, ListenerOptions, ConnectOptions};
-use std::{io::{self, Read, Write}, path::Path, time::{Duration, Instant}, sync::{Arc, atomic::{AtomicU64, Ordering}}};
+use std::{io::{self, Read, Write}, path::Path, time::Duration};
+#[cfg(windows)]
+use std::{time::Instant, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 
 #[cfg(windows)]
 type RawStream = interprocess::os::windows::named_pipe::DuplexPipeStream<interprocess::os::windows::named_pipe::pipe_mode::Bytes>;
 #[cfg(windows)]
 type RawListener = interprocess::os::windows::named_pipe::PipeListener<interprocess::os::windows::named_pipe::pipe_mode::Bytes, interprocess::os::windows::named_pipe::pipe_mode::Bytes>;
-#[cfg(not(windows))]
-type RawStream = local_socket::Stream;
-#[cfg(not(windows))]
-type RawListener = local_socket::Listener;
 
+#[cfg(windows)]
 pub struct Stream { inner: RawStream, limits: Arc<Limits> }
+#[cfg(windows)]
 #[derive(Default)]
 struct Limits { read_ms: AtomicU64, write_ms: AtomicU64 }
+#[cfg(windows)]
 pub struct Listener(RawListener);
 
+/// Unix: the kernel enforces read/write deadlines (SO_RCVTIMEO/SO_SNDTIMEO), so no polling.
+#[cfg(unix)]
+pub struct Stream { inner: std::os::unix::net::UnixStream }
+#[cfg(unix)]
+pub struct Listener { inner: std::os::unix::net::UnixListener, path: std::path::PathBuf }
+
 pub fn name(home: &Path) -> String {
+    #[cfg(unix)]
+    {
+        // sun_path is 108 bytes: keep the socket short. XDG_RUNTIME_DIR is per-user, 0700, on tmpfs.
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)
+            .filter(|d| d.is_dir()).unwrap_or_else(|| home.to_path_buf());
+        dir.join(format!("{}.sock", hashed(home))).display().to_string()
+    }
+    #[cfg(windows)]
+    hashed(home)
+}
+
+fn hashed(home: &Path) -> String {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     home.to_string_lossy().replace('\\', "/").to_lowercase().hash(&mut hash);
     std::env::var("USERDOMAIN").unwrap_or_default().hash(&mut hash);
-    std::env::var("USERNAME").unwrap_or_default().hash(&mut hash);
+    std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default().hash(&mut hash);
     format!("wsm-{:016x}", hash.finish())
 }
 
+#[cfg(windows)]
 impl Listener {
     pub fn bind(name: &str) -> Result<Self> {
-        #[cfg(windows)]
         {
             use interprocess::os::windows::{named_pipe::PipeListenerOptions, security_descriptor::SecurityDescriptor};
             let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)")?;
@@ -43,13 +62,12 @@ impl Listener {
             options.output_buffer_size_hint = 1 << 20;
             Ok(Self(options.create_duplex()?))
         }
-        #[cfg(not(windows))]
-        { Ok(Self(ListenerOptions::new().name(name.to_ns_name::<GenericNamespaced>()?).create_sync()?)) }
     }
 
     pub fn accept(&self) -> io::Result<Stream> { Stream::wrap(self.0.accept()?) }
 }
 
+#[cfg(windows)]
 impl Stream {
     fn wrap(inner: RawStream) -> io::Result<Self> {
         // Windows named pipes do not implement socket-style IO timeouts. Nonblocking pipe IO
@@ -58,14 +76,7 @@ impl Stream {
         Ok(Self { inner, limits: Default::default() })
     }
     pub fn connect(name: &str) -> Result<Self> {
-        #[cfg(windows)]
-        { Ok(Self::wrap(RawStream::connect_by_path(pipe_path(name)?)?)?) }
-        #[cfg(not(windows))]
-        {
-        let name = name.to_ns_name::<GenericNamespaced>()?;
-        let options = ConnectOptions::new().name(name).wait_mode(interprocess::ConnectWaitMode::Timeout(Duration::from_secs(3)));
-        Ok(Self::wrap(options.connect_sync()?)?)
-        }
+        Ok(Self::wrap(RawStream::connect_by_path(pipe_path(name)?)?)?)
     }
     pub fn try_clone(&self) -> io::Result<Self> { Ok(Self { inner: self.inner.try_clone()?, limits: self.limits.clone() }) }
     pub fn set_read_timeout(&self, limit: Option<Duration>) -> io::Result<()> {
@@ -75,7 +86,9 @@ impl Stream {
         self.limits.write_ms.store(timeout_ms(limit), Ordering::Relaxed); Ok(())
     }
 }
+#[cfg(windows)]
 fn timeout_ms(limit: Option<Duration>) -> u64 { limit.map(|t| u64::try_from(t.as_millis().max(1)).unwrap_or(u64::MAX)).unwrap_or(0) }
+#[cfg(windows)]
 fn retry<T>(limit: u64, mut io: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let start = Instant::now();
     loop {
@@ -90,6 +103,7 @@ fn retry<T>(limit: u64, mut io: impl FnMut() -> io::Result<T>) -> io::Result<T> 
         }
     }
 }
+#[cfg(windows)]
 impl Read for Stream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() { return Ok(0); }
@@ -105,6 +119,7 @@ impl Read for Stream {
         })
     }
 }
+#[cfg(windows)]
 impl Write for Stream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         retry(self.limits.write_ms.load(Ordering::Relaxed), || {
@@ -132,6 +147,51 @@ fn pipe_readable(pipe: &RawStream) -> io::Result<bool> {
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(available > 0) }
 }
 
+#[cfg(unix)]
+impl Listener {
+    /// Exclusive: a live daemon on the same socket makes this fail; a stale file is replaced.
+    pub fn bind(name: &str) -> Result<Self> {
+        use std::os::unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}};
+        let path = std::path::PathBuf::from(name);
+        if path.exists() {
+            anyhow::ensure!(UnixStream::connect(&path).is_err(), "another wsmd is listening on {name}");
+            std::fs::remove_file(&path)?;
+        }
+        // umask-independent: create under a restrictive mode before anyone can connect.
+        let inner = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Self { inner, path })
+    }
+
+    pub fn accept(&self) -> io::Result<Stream> { Ok(Stream { inner: self.inner.accept()?.0 }) }
+}
+
+#[cfg(unix)]
+impl Drop for Listener {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
+}
+
+#[cfg(unix)]
+impl Stream {
+    pub fn connect(name: &str) -> Result<Self> {
+        Ok(Self { inner: std::os::unix::net::UnixStream::connect(name)? })
+    }
+    pub fn try_clone(&self) -> io::Result<Self> { Ok(Self { inner: self.inner.try_clone()? }) }
+    pub fn set_read_timeout(&self, limit: Option<Duration>) -> io::Result<()> { self.inner.set_read_timeout(limit) }
+    pub fn set_write_timeout(&self, limit: Option<Duration>) -> io::Result<()> { self.inner.set_write_timeout(limit) }
+}
+
+#[cfg(unix)]
+impl Read for Stream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> { self.inner.read(bytes) }
+}
+
+#[cfg(unix)]
+impl Write for Stream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { self.inner.write(bytes) }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,9 +199,14 @@ mod tests {
     #[test]
     fn duplex_named_pipe_and_exclusive_listener() {
         let name = format!("wsm-test-{}", crate::provider::random_hex(8));
+        #[cfg(unix)]
+        let name = std::env::temp_dir().join(format!("{name}.sock")).display().to_string();
         let listener = Listener::bind(&name).unwrap();
         assert!(Listener::bind(&name).is_err(), "a second daemon must not bind the same pipe");
         let server = std::thread::spawn(move || {
+            // Unix: the failed second bind probed liveness with a connection; it's queued first.
+            #[cfg(unix)]
+            drop(listener.accept().unwrap());
             let mut s = listener.accept().unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut b = [0; 4]; s.read_exact(&mut b).unwrap(); assert_eq!(&b, b"ping");

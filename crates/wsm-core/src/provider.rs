@@ -28,22 +28,82 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(dir: PathBuf) -> Self { Self { dir } }
-    pub fn qemu(&self) -> PathBuf { self.dir.join("qemu").join("qemu-system-x86_64.exe") }
-    pub fn qemu_img(&self) -> PathBuf { self.dir.join("qemu").join("qemu-img.exe") }
-    pub fn bios_dir(&self) -> PathBuf { self.dir.join("qemu").join("pc-bios") }
-    pub fn ovmf_code(&self) -> PathBuf { self.dir.join("firmware").join("OVMF_CODE.fd") }
-    pub fn ovmf_vars(&self) -> PathBuf { self.dir.join("firmware").join("OVMF_VARS.fd") }
+    pub fn qemu(&self) -> PathBuf { self.tool("qemu", "qemu-system-x86_64") }
+    pub fn qemu_img(&self) -> PathBuf { self.tool("qemu", "qemu-img") }
+    pub fn bios_dir(&self) -> PathBuf {
+        let own = self.dir.join("qemu").join("pc-bios");
+        if cfg!(windows) || own.is_dir() { return own; }
+        // Distribution QEMU: its data dir holds the option ROMs (efi-virtio.rom, ...).
+        SYSTEM_QEMU_DATA.iter().map(PathBuf::from).find(|p| p.is_dir()).unwrap_or(own)
+    }
+    pub fn ovmf_code(&self) -> PathBuf { self.firmware(&["OVMF_CODE.fd"], SYSTEM_OVMF_CODE) }
+    pub fn ovmf_vars(&self) -> PathBuf { self.firmware(&["OVMF_VARS.fd"], SYSTEM_OVMF_VARS) }
     pub fn rom(&self) -> PathBuf { self.dir.join("qemu").join("ReimsVgpu.rom") }
     /// 7-Zip (LGPL, shipped in the runtime): reads the installer ISO's HFS+ volume for the base builder.
-    pub fn seven_zip(&self) -> PathBuf { self.dir.join("tools").join("7z.exe") }
+    /// On Linux the distribution's `7z` (Arch: `7zip`) is used when none is bundled.
+    pub fn seven_zip(&self) -> PathBuf { self.tool("tools", "7z") }
     pub fn oc_template(&self, vendor: &str) -> PathBuf {
-        self.dir.join("firmware").join(format!("opencore-{vendor}.img"))
+        let name = format!("opencore-{vendor}.img");
+        let own = self.dir.join("firmware").join(&name);
+        if cfg!(windows) || own.exists() { return own; }
+        // Packaged installs (PKGBUILD) put shared, read-only firmware under /usr/share/wsm.
+        SYSTEM_WSM_DATA.iter().map(|d| Path::new(d).join("firmware").join(&name)).find(|p| p.exists()).unwrap_or(own)
     }
     pub fn missing(&self) -> Vec<PathBuf> {
         [self.qemu(), self.qemu_img(), self.ovmf_code(), self.ovmf_vars()]
             .into_iter()
             .filter(|p| !p.exists())
             .collect()
+    }
+
+    /// A runtime binary: `<runtime>/<sub>/<name>[.exe]` when bundled, else (Unix) the one on PATH.
+    fn tool(&self, sub: &str, name: &str) -> PathBuf {
+        let own = self.dir.join(sub).join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        if cfg!(windows) || own.exists() { return own; }
+        crate::hostinfo::which(name).unwrap_or(own)
+    }
+
+    /// Bundled firmware first, then the distribution's edk2 build.
+    fn firmware(&self, own: &[&str], system: &[&str]) -> PathBuf {
+        let bundled = self.dir.join("firmware").join(own[0]);
+        if cfg!(windows) || bundled.exists() { return bundled; }
+        system.iter().map(PathBuf::from).find(|p| p.exists()).unwrap_or(bundled)
+    }
+}
+
+/// Where distributions install QEMU's data files. Arch: /usr/share/qemu.
+const SYSTEM_QEMU_DATA: &[&str] = &["/usr/share/qemu", "/usr/local/share/qemu"];
+/// Non-secure-boot x64 OVMF. Arch `edk2-ovmf` ships the 4 MiB builds under /usr/share/edk2/x64;
+/// Debian/Ubuntu and Fedora paths follow so the same binary works there.
+const SYSTEM_OVMF_CODE: &[&str] = &[
+    "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+    "/usr/share/edk2/x64/OVMF_CODE.fd",
+    "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "/usr/share/OVMF/OVMF_CODE.fd",
+    "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+];
+const SYSTEM_OVMF_VARS: &[&str] = &[
+    "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+    "/usr/share/edk2/x64/OVMF_VARS.fd",
+    "/usr/share/OVMF/OVMF_VARS_4M.fd",
+    "/usr/share/OVMF/OVMF_VARS.fd",
+    "/usr/share/edk2/ovmf/OVMF_VARS.fd",
+];
+const SYSTEM_WSM_DATA: &[&str] = &["/usr/share/wsm", "/usr/local/share/wsm"];
+
+/// The host's hypervisor: WHPX on Windows, KVM on Linux.
+pub fn default_accel() -> &'static str {
+    if cfg!(windows) { "whpx,hyperv=off" } else { "kvm" }
+}
+
+/// The accelerator to pass to QEMU. A manifest written on another host OS (an instance directory
+/// copied from Windows) names an accelerator this host doesn't have: use the native one.
+pub fn host_accel(configured: &str) -> String {
+    let native_is_whpx = cfg!(windows);
+    if configured.is_empty() || configured.starts_with("whpx") != native_is_whpx && !configured.starts_with("tcg") {
+        default_accel().to_string()
+    } else {
+        configured.to_string()
     }
 }
 
@@ -63,7 +123,7 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     p("-L"); p(&fwd(&rt.bios_dir()));
     p("-name"); p(&format!("wsm-{}", m.name));
     p("-machine"); p("q35");
-    p("-accel"); p(&m.accel);
+    p("-accel"); p(&host_accel(&m.accel));
     p("-cpu"); p(CPU_MODEL);
     p("-smp"); p(&format!("{n},sockets=1,cores={n},threads=1", n = m.vcpus));
     p("-m"); p(&format!("{}M", m.ram_mib));
@@ -125,12 +185,15 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
 
 /// Environment for the QEMU process (never leaks into the user's session).
 pub fn build_env(m: &Manifest, rt: &Runtime, logs: &Path) -> Vec<(String, String)> {
+    let sep = if cfg!(windows) { ';' } else { ':' };
     let mut e = vec![
         ("WSM_WHPX_ALLOW_MIGRATION".to_string(), "1".to_string()),
-        ("PATH".to_string(), format!("{};{}", rt.dir.join("qemu").display(), std::env::var("PATH").unwrap_or_default())),
+        ("PATH".to_string(), format!("{}{sep}{}", rt.dir.join("qemu").display(), std::env::var("PATH").unwrap_or_default())),
         ("TMP".to_string(), logs.display().to_string()),
         ("TEMP".to_string(), logs.display().to_string()),
     ];
+    #[cfg(unix)]
+    e.push(("TMPDIR".to_string(), logs.display().to_string()));
     if m.gpu {
         e.push(("REIMS_VGPU_WINDOW".into(), "1".into()));
         e.push(("REIMS_VGPU_LOG".into(), "info".into()));
@@ -169,14 +232,19 @@ pub fn spawn(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) -> Re
         // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: QEMU must outlive the CLI/service console.
         cmd.creation_flags(0x0800_0000 | 0x0000_0200);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group: a Ctrl-C in the terminal that started wsmd must not reach QEMU.
+        cmd.process_group(0);
+    }
     let child = cmd.spawn().with_context(|| format!("starting {}", rt.qemu().display()))?;
     let pid = child.id();
     std::fs::write(d.pid(), pid.to_string())?;
-    #[cfg(windows)]
     if let Some(created) = process_identity(pid) {
         std::fs::write(d.pid().with_extension("identity"), created.to_string())?;
     }
-    if m.gpu {
+    if m.gpu && cfg!(windows) {
         std::thread::spawn(move || {
             for _ in 0..300 {
                 if !pid_alive(pid) || crate::hostinfo::set_vm_window_visible(pid, false) { break; }
@@ -188,19 +256,19 @@ pub fn spawn(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) -> Re
 }
 
 pub fn pid_alive(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        process_identity(pid).is_some()
-    }
-    #[cfg(not(windows))]
-    {
-    let mut c = Command::new("tasklist");
-    c.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
-    crate::ssh::hidden(&mut c)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
-        .unwrap_or(false)
-    }
+    process_identity(pid).is_some()
+}
+
+/// Linux: `/proc/<pid>/stat` field 22 (start time in clock ticks since boot) identifies the process
+/// across PID reuse; a zombie counts as gone. No subprocess per check.
+#[cfg(unix)]
+fn process_identity(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm (field 2) may contain spaces and parentheses: parse after the last ')'.
+    let rest = &stat[stat.rfind(')')? + 2..];
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    if matches!(f.first(), Some(&"Z") | Some(&"X")) { return None; }
+    f.get(19)?.parse().ok()
 }
 
 /// Query the process directly instead of launching tasklist for every `exec`.
@@ -229,7 +297,6 @@ fn process_identity(pid: u32) -> Option<u64> {
 /// PID recorded for this instance if (and only if) that process still exists.
 pub fn running_pid(d: &InstanceDirs) -> Option<u32> {
     let pid: u32 = std::fs::read_to_string(d.pid()).ok()?.trim().parse().ok()?;
-    #[cfg(windows)]
     if let Ok(recorded) = std::fs::read_to_string(d.pid().with_extension("identity"))
         && process_identity(pid) != recorded.trim().parse::<u64>().ok() {
             let _ = std::fs::remove_file(d.pid());
@@ -239,8 +306,10 @@ pub fn running_pid(d: &InstanceDirs) -> Option<u32> {
 }
 
 pub fn kill(pid: u32) {
-    let mut c = Command::new("taskkill");
-    c.args(["/F", "/PID", &pid.to_string()]);
+    #[cfg(windows)]
+    let mut c = { let mut c = Command::new("taskkill"); c.args(["/F", "/PID", &pid.to_string()]); c };
+    #[cfg(not(windows))]
+    let mut c = { let mut c = Command::new("kill"); c.args(["-KILL", &pid.to_string()]); c };
     let _ = crate::ssh::hidden(&mut c).output();
 }
 
@@ -273,5 +342,25 @@ mod tests {
         assert!(a.iter().any(|x| x.contains("apple-gfx-pci")));
         assert!(a.windows(2).any(|w| w[0] == "-incoming" && w[1] == "unix:C:/w/instances/default/migrate.sock"));
         assert!(a.windows(2).any(|w| w[0] == "-m" && w[1] == "4096M"));
+    }
+
+    #[test]
+    fn accel_follows_host() {
+        assert_eq!(host_accel("tcg"), "tcg");
+        if cfg!(windows) {
+            assert_eq!(host_accel("kvm"), "whpx,hyperv=off");
+        } else {
+            assert_eq!(host_accel("whpx,hyperv=off"), "kvm");
+            assert_eq!(host_accel("kvm"), "kvm");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_process_is_alive_and_identified() {
+        let me = std::process::id();
+        assert!(pid_alive(me));
+        assert!(process_identity(me).is_some());
+        assert!(!pid_alive(u32::MAX - 1));
     }
 }

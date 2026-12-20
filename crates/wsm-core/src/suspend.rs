@@ -4,8 +4,10 @@
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::fs::File;
+#[cfg(windows)]
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+use crate::afunix::Sock;
 
 use crate::afunix;
 use std::path::Path;
@@ -41,28 +43,43 @@ pub fn save(qmp_sock: &Path, mig_sock: &Path, file: &Path) -> Result<SaveStats> 
     let sink: JoinHandle<Result<(u64, f64)>> = std::thread::spawn(move || {
         let mut c = listener.accept()?;
         drop(listener); // one connection only; removes the socket file
-        // Short timeout: after "completed" the rest is already in loopback buffers.
-        c.set_read_timeout(Some(Duration::from_millis(100)))?;
-        let mut f = File::create(&tmp2)?;
-        let mut buf = vec![0u8; 4 << 20];
-        let mut n = 0u64;
-        loop {
-            let k = match c.read(&mut buf) {
-                Ok(k) => k,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    if done2.load(Ordering::SeqCst) { break } else { continue }
+        // Linux QEMU closes the stream after "completed", so EOF ends it, and std::io::copy moves
+        // socket -> file with splice(2): no userspace copy of the multi-GB guest RAM.
+        #[cfg(unix)]
+        let r = {
+            let mut f = File::create(&tmp2)?;
+            let n = std::io::copy(&mut c, &mut f)?;
+            let t = Instant::now();
+            f.sync_all()?;
+            let _ = &done2;
+            Ok((n, t.elapsed().as_secs_f64()))
+        };
+        #[cfg(windows)]
+        let r = {
+            // Short timeout: after "completed" the rest is already in loopback buffers.
+            c.set_read_timeout(Some(Duration::from_millis(100)))?;
+            let mut f = File::create(&tmp2)?;
+            let mut buf = vec![0u8; 4 << 20];
+            let mut n = 0u64;
+            loop {
+                let k = match c.read(&mut buf) {
+                    Ok(k) => k,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        if done2.load(Ordering::SeqCst) { break } else { continue }
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if k == 0 {
+                    break;
                 }
-                Err(e) => return Err(e.into()),
-            };
-            if k == 0 {
-                break;
+                f.write_all(&buf[..k])?;
+                n += k as u64;
             }
-            f.write_all(&buf[..k])?;
-            n += k as u64;
-        }
-        let t = Instant::now();
-        f.sync_all()?;
-        Ok((n, t.elapsed().as_secs_f64()))
+            let t = Instant::now();
+            f.sync_all()?;
+            Ok((n, t.elapsed().as_secs_f64()))
+        };
+        r
     });
     // The completion pass runs with QEMU's main loop busy, so QMP replies can take as long as the copy.
     // If QEMU never connects, a connection of our own releases the sink's accept().
@@ -99,13 +116,13 @@ pub fn save(qmp_sock: &Path, mig_sock: &Path, file: &Path) -> Result<SaveStats> 
             release(&done);
             bail!("migration timeout");
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(20));
     }
     let migrate_s = t0.elapsed().as_secs_f64();
     done.store(true, Ordering::SeqCst);
     let t1 = Instant::now();
     let (bytes, sync_s) = sink.join().map_err(|_| anyhow::anyhow!("sink panicked"))??;
-    let drain_s = t1.elapsed().as_secs_f64() - sync_s;
+    let drain_s = (t1.elapsed().as_secs_f64() - sync_s).max(0.0);
     std::fs::rename(&tmp, file)?;
     Ok(SaveStats { bytes, migrate_s, drain_s, sync_s })
 }
@@ -113,18 +130,24 @@ pub fn save(qmp_sock: &Path, mig_sock: &Path, file: &Path) -> Result<SaveStats> 
 /// Feed `file` into a QEMU started with `-incoming unix:<mig_sock>`. Returns the open connection:
 /// QEMU on Windows doesn't close it after loading (P1), so the caller watches QMP for the end of the
 /// load and drops the stream afterwards.
-pub fn feed(mig_sock: &Path, file: &Path) -> Result<TcpStream> {
+pub fn feed(mig_sock: &Path, file: &Path) -> Result<Sock> {
     let mut c = afunix::connect_retry(mig_sock, Duration::from_secs(15)).context("connecting to -incoming")?;
     let mut f = File::open(file)?;
-    let mut buf = vec![0u8; 4 << 20];
-    loop {
-        let k = f.read(&mut buf)?;
-        if k == 0 {
-            break;
+    // Linux: sendfile/splice file -> socket inside the kernel.
+    #[cfg(unix)]
+    std::io::copy(&mut f, &mut c)?;
+    #[cfg(windows)]
+    {
+        let mut buf = vec![0u8; 4 << 20];
+        loop {
+            let k = f.read(&mut buf)?;
+            if k == 0 {
+                break;
+            }
+            c.write_all(&buf[..k])?;
         }
-        c.write_all(&buf[..k])?;
+        c.flush()?;
     }
-    c.flush()?;
     Ok(c)
 }
 

@@ -11,5 +11,8 @@ toml.workspace = true
 sha2.workspace = true
 fatfs = "0.3"
 plist = "1"
+
+# Named pipes for the daemon IPC exist only on Windows; Unix uses std AF_UNIX sockets.
+[target.'cfg(windows)'.dependencies]
 interprocess = { version = "=2.4.7", default-features = false }
 widestring = "=1.2.1"

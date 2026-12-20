@@ -2,7 +2,7 @@
 //! output (so a late `wsm shell` still sees the boot log) and relays to token-authenticated CLI sessions.
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use wsm_core::afunix::Sock;
 use wsm_core::ipc::Stream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ const RING: usize = 64 * 1024;
 pub struct Hub {
     ring: Mutex<VecDeque<u8>>,
     clients: Mutex<Vec<Stream>>,
-    qemu: Mutex<Option<TcpStream>>,
+    qemu: Mutex<Option<Sock>>,
 }
 
 impl Hub {

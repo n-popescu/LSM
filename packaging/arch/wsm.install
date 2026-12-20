@@ -1,0 +1,17 @@
+post_install() {
+  cat <<'MSG'
+==> wsm: one-time host setup
+  1. KVM access:      sudo usermod -aG kvm "$USER"   (then log out and back in)
+  2. MSR handling:    /etc/modprobe.d/wsm-kvm.conf sets kvm.ignore_msrs=1 from the next boot;
+                      for now:  echo 1 | sudo tee /sys/module/kvm/parameters/ignore_msrs
+  3. OpenCore images: copy firmware/opencore-{intel,amd}.img from the wsm release ZIP into
+                      /usr/share/wsm/firmware/ (or ~/.local/share/wsm/runtime/firmware/)
+  4. Check:           wsm doctor
+  Docs: /usr/share/doc/wsm/LINUX.md
+MSG
+}
+
+post_upgrade() {
+  # A daemon from the previous version is refused by the protocol check and replaced on next use.
+  true
+}

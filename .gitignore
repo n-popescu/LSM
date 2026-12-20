@@ -27,3 +27,8 @@ wheels/
 state.bin
 macOS*.iso
 NUL
+
+# makepkg output (packaging/arch)
+packaging/arch/src/
+packaging/arch/pkg/
+packaging/arch/*.pkg.tar.*

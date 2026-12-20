@@ -17,7 +17,9 @@ sha2 = "0.10"
 wsm-core = { path = "crates/wsm-core" }
 
 [profile.release]
-opt-level = "z"
+# Speed over size: wsmd sits on the exec/suspend hot path (JSON framing, SHA-256 of
+# multi-GB images, WebDAV); the size saving of "z" is irrelevant next to a 17 GB base.
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

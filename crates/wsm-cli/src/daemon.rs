@@ -14,9 +14,9 @@ pub fn ensure(home: &Path) -> Result<DaemonInfo> {
         && alive(&i) {
             return Ok(i);
         }
-    let exe = std::env::current_exe()?.with_file_name("wsmd.exe");
+    let exe = std::env::current_exe()?.with_file_name(format!("wsmd{}", std::env::consts::EXE_SUFFIX));
     if !exe.exists() {
-        bail!("{} not found next to wsm.exe", exe.display());
+        bail!("{} not found next to wsm", exe.display());
     }
     let _ = std::fs::remove_file(proto::info_path(home));
     let mut cmd = std::process::Command::new(exe);
@@ -28,6 +28,13 @@ pub fn ensure(home: &Path) -> Result<DaemonInfo> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000 | 0x0000_0200 | 0x0000_0008); // no window, new group, detached
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Detach from the terminal's process group: Ctrl-C / job control in this shell must not
+        // reach the long-lived daemon (or, through it, QEMU).
+        cmd.process_group(0);
+    }
     cmd.spawn()?;
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(10) {
@@ -35,7 +42,7 @@ pub fn ensure(home: &Path) -> Result<DaemonInfo> {
             && alive(&i) {
                 return Ok(i);
             }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
     }
     bail!("wsmd did not start")
 }

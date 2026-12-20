@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use crate::afunix::Sock;
 use std::path::Path;
 use std::time::Duration;
 
 pub struct Qmp {
-    r: BufReader<TcpStream>,
-    w: TcpStream,
+    r: BufReader<Sock>,
+    w: Sock,
 }
 
 impl Qmp {

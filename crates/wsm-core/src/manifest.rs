@@ -62,7 +62,7 @@ impl Manifest {
             idle_minutes: 15,
             oc_image: String::new(),
             oc_vcpus: 0,
-            accel: "whpx,hyperv=off".into(),
+            accel: crate::provider::default_accel().into(),
             display: "1920x1080".into(),
         }
     }
