@@ -49,6 +49,8 @@ impl InstanceDirs {
     pub fn qmp_sock(&self) -> PathBuf { self.root.join("qmp.sock") }
     pub fn serial_sock(&self) -> PathBuf { self.root.join("serial.sock") }
     pub fn migrate_sock(&self) -> PathBuf { self.root.join("migrate.sock") }
+    /// Linux desktop display (QEMU's VNC server on an owner-only socket file, never TCP).
+    pub fn vnc_sock(&self) -> PathBuf { self.root.join("vnc.sock") }
 }
 
 pub fn runtime_dir(home: &Path) -> PathBuf { home.join("runtime") }

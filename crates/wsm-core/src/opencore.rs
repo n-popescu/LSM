@@ -145,6 +145,21 @@ pub fn set_csr(cfg: &mut plist::Value, v: u32) -> Result<()> {
     Ok(())
 }
 
+/// Firmware framebuffer size macOS keeps when it has no GPU driver (the VGA profile): it renders
+/// the whole desktop into this GOP mode. `res` is `WIDTHxHEIGHT`; OpenCore takes `WxH@32`.
+pub fn set_resolution(cfg: &mut plist::Value, res: &str) -> Result<()> {
+    let (w, h) = res.split_once('x').context("resolution must be WIDTHxHEIGHT")?;
+    let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
+    anyhow::ensure!((640..=3840).contains(&w) && (480..=2160).contains(&h), "resolution {res} out of range");
+    let root = cfg.as_dictionary_mut().context("config.plist root")?;
+    if root.get("UEFI").is_none() { root.insert("UEFI".into(), plist::Dictionary::new().into()); }
+    let uefi = root.get_mut("UEFI").and_then(|u| u.as_dictionary_mut()).context("UEFI is not a dictionary")?;
+    if uefi.get("Output").is_none() { uefi.insert("Output".into(), plist::Dictionary::new().into()); }
+    let out = uefi.get_mut("Output").and_then(|o| o.as_dictionary_mut()).context("UEFI/Output is not a dictionary")?;
+    out.insert("Resolution".into(), format!("{w}x{h}@32").into());
+    Ok(())
+}
+
 /// Append `extra` to the template's boot-args (e.g. `-s` for the builder's single-user stage).
 pub fn add_boot_args(cfg: &mut plist::Value, extra: &str) -> Result<()> {
     let v = cfg
@@ -293,6 +308,15 @@ pub fn remove_boot_arg(cfg: &mut plist::Value, word: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolution_is_written_and_validated() {
+        let mut cfg = plist::Value::Dictionary(plist::Dictionary::new());
+        set_resolution(&mut cfg, "2560x1440").unwrap();
+        let r = cfg.as_dictionary().unwrap()["UEFI"].as_dictionary().unwrap()["Output"].as_dictionary().unwrap()["Resolution"].as_string().unwrap().to_string();
+        assert_eq!(r, "2560x1440@32");
+        assert!(set_resolution(&mut cfg, "99999x1").is_err());
+    }
 
     #[test]
     fn patches_cores_and_identity() {

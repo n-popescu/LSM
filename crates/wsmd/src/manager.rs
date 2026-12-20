@@ -106,6 +106,7 @@ impl Manager {
         }
         if let Some(r) = args["ram"].as_u64() { m.ram_mib = r as u32; }
         if let Some(c) = args["vcpus"].as_u64() { m.vcpus = c as u32; }
+        if let Some(r) = args["resolution"].as_str() { m.display = r.to_string(); }
         m.validate()?;
         if !self.rt.missing().is_empty() {
             bail!("runtime incomplete, missing: {:?}", self.rt.missing());
@@ -154,6 +155,11 @@ impl Manager {
         wsm_core::opencore::make_instance_image(&tmpl, std::path::Path::new(&m.oc_image), m.vcpus, &id)?;
         if m.kind == "lite" {
             wsm_core::opencore::edit_config(std::path::Path::new(&m.oc_image), |cfg| wsm_core::opencore::set_csr(cfg, 0x67))?;
+        }
+        if !cfg!(windows) && !m.gpu {
+            // VGA profile: the firmware mode is the desktop size for the guest's whole life.
+            let res = m.display.clone();
+            wsm_core::opencore::edit_config(std::path::Path::new(&m.oc_image), |cfg| wsm_core::opencore::set_resolution(cfg, &res))?;
         }
         m.oc_vcpus = m.vcpus;
         Ok(())

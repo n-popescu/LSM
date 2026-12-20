@@ -171,13 +171,22 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
             "display-modes": [format!("{}@60", m.display), "1280x720@60"]
         });
         p("-device"); p(&dev.to_string());
-    } else {
+    } else if cfg!(windows) {
         p("-device"); p("VGA");
+    } else {
+        // Linux desktop: macOS has no driver for any QEMU GPU, so it draws into the firmware
+        // framebuffer. 32 MiB of VRAM fits up to 3840x2160x32 (16 MiB stops short of 2560x1600).
+        p("-device"); p("VGA,vgamem_mb=32");
     }
     p("-device"); p("qemu-xhci,id=xhci,addr=0x5,p2=8,p3=6,conditional-intr-mapping=on");
     p("-device"); p("usb-kbd,id=kbd,bus=xhci.0");
     p("-device"); p("usb-tablet,id=tablet,bus=xhci.0");
     p("-display"); p("none");
+    if !cfg!(windows) && !m.gpu {
+        // Always-on, viewer-on-demand display (`wsm gui start`): like the hidden GPU window on Windows,
+        // the desktop keeps running while no window shows it. A socket file, not a TCP port.
+        p("-vnc"); p(&format!("unix:{}", fwd(&d.vnc_sock())));
+    }
     p("-monitor"); p("none");
     p("-chardev"); p(&format!("socket,id=ser0,path={},server=on,wait=off", fwd(&d.serial_sock())));
     p("-serial"); p("chardev:ser0");

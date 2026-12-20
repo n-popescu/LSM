@@ -27,7 +27,19 @@ pub enum CpuVendor {
 
 impl CpuVendor {
     /// Name used for the OpenCore template file (`opencore-<name>.img`).
+    ///
+    /// The AMD template carries patches for WHPX/Hyper-V gaps on AMD hosts (CPUID leaves 2/4/5 not
+    /// exiting to QEMU, Intel-only MSRs #GP'ing without reaching QEMU; docs/AMD-OPENCORE-PATCHES.md).
+    /// KVM virtualises CPUID completely and, with kvm.ignore_msrs=1, absorbs those MSR accesses, so
+    /// the Intel-vendor guest CPU needs no AMD patches there: Linux uses the Intel template on any
+    /// x86 host. `WSM_OC_VARIANT=amd|intel` overrides the choice.
     pub fn oc_variant(self) -> &'static str {
+        match std::env::var("WSM_OC_VARIANT").as_deref() {
+            Ok("amd") => return "amd",
+            Ok("intel") => return "intel",
+            _ => {}
+        }
+        if !cfg!(windows) { return "intel"; }
         match self {
             CpuVendor::Intel => "intel",
             _ => "amd",
