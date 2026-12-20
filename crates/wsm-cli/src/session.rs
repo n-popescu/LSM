@@ -186,6 +186,8 @@ struct Agent {
     cfg: config::Session,
     exe: PathBuf,
     target: (String, u16, PathBuf),
+    /// reims-vgpu instance: macOS's cursor is a hardware one, coherence keeps the host's.
+    gpu: bool,
     mode: Mutex<Mode>,
     prev_ws: Mutex<Option<String>>,
     coherence: Mutex<Option<(Child, ChildStdin)>>,
@@ -228,6 +230,7 @@ impl Agent {
         let log = std::fs::File::create(d.logs().join("coherence.log"))?;
         let mut cmd = Command::new(exe);
         if self.cfg.swap_ctrl_cmd { cmd.arg("--swap-ctrl-cmd"); }
+        if self.gpu { cmd.arg("--host-cursor"); }
         let mut child = cmd.arg("--vnc").arg(d.vnc_sock())
             .args(["--ssh-port", &self.target.1.to_string(), "--user", &self.target.0]).arg("--key").arg(&self.target.2)
             .args(["--mode", if mode == Mode::MacOs { "desktop" } else { "apps" }, "--control"])
@@ -272,6 +275,32 @@ impl Agent {
         }).ok();
     }
 
+    /// Binds: the toggle everywhere; in macOS mode only the submap's (launcher, toggle, moving Linux
+    /// windows with Super+Ctrl+drag), so every other Super shortcut is Command for macOS.
+    /// hyprland.conf binds per submap, so one list serves both modes and is set once (`initial`).
+    /// In hyprland.lua a key has one bind across all submaps (binding it in a submap replaces the
+    /// plain one), so the toggle can't be in both: each switch sets that mode's binds.
+    fn apply_binds(&self, mode: Mode, initial: bool) {
+        let lua = matches!(hypr::dialect(), hypr::Dialect::Lua);
+        if !lua && !initial { return; }
+        let exe = self.exe.display().to_string();
+        let (toggle, launch) = (self.cfg.toggle_key.trim(), self.cfg.launcher_key.trim());
+        let plain = format!("bind {toggle}, exec, {exe} mode toggle");
+        let mut binds = Vec::new();
+        if !lua || mode == Mode::Linux { binds.push(plain.clone()); }
+        if !lua || mode == Mode::MacOs {
+            binds.extend([
+                format!("submap {SUBMAP}"),
+                plain,
+                format!("bind {launch}, exec, {exe} session launcher"),
+                "bindm SUPER CTRL, mouse:272, movewindow".into(),
+                "bindm SUPER CTRL, mouse:273, resizewindow".into(),
+                "submap reset".into(),
+            ]);
+        }
+        hypr::keywords(&binds);
+    }
+
     fn set_mode(&self, want: Mode) -> String {
         let cur = *self.mode.lock().unwrap();
         if cur == want { return format!("already in {} mode", want.name()); }
@@ -281,6 +310,7 @@ impl Agent {
                 if let Some(ws) = hypr::active_workspace().filter(|w| w != MAC_WS) { *self.prev_ws.lock().unwrap() = Some(ws); }
                 self.coherence_cmd("desktop");
                 sh(&self.cfg.hide_bar);
+                self.apply_binds(Mode::MacOs, false);
                 let mut cmds = vec![format!("workspace name:{MAC_WS}"), format!("submap {SUBMAP}")];
                 // Windows already there float, so the desktop is not covered.
                 for c in hypr::clients().iter().filter(|c| c.workspace == MAC_WS && !c.floating && !is_ours(&c.class)) {
@@ -294,6 +324,7 @@ impl Agent {
                 sh(&self.cfg.show_bar);
                 let back = self.prev_ws.lock().unwrap().clone().unwrap_or_else(|| "1".into());
                 let back_ws = if back.parse::<i64>().is_ok() { back.clone() } else { format!("name:{back}") };
+                self.apply_binds(Mode::Linux, false);
                 let mut cmds = vec!["submap reset".to_string()];
                 // Give windows back: where they came from, tiled again if they were.
                 let clients: HashMap<String, hypr::Client> = hypr::clients().into_iter().map(|c| (c.address.clone(), c)).collect();
@@ -581,7 +612,7 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     let (m, key) = crate::target_for(name)?;
     let agent = Arc::new(Agent {
         name: name.to_string(), cfg: cfg.clone(), exe: std::env::current_exe()?,
-        target: (m.user.clone(), m.ssh_port, key),
+        target: (m.user.clone(), m.ssh_port, key), gpu: m.gpu,
         mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), coherence: Mutex::new(None), quitting: Mutex::new(false),
         catalog: Mutex::new(if cfg.dock_apps { linuxapps::catalog() } else { Vec::new() }),
         adhoc: Mutex::default(), windows: Mutex::default(), launched: Mutex::default(), host_opened: Mutex::default(), jobs: Mutex::new(None),
@@ -589,21 +620,8 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     agent.spawn_coherence(Mode::Linux)?;
     agent.supervise();
 
-    // Binds: the toggle everywhere; in macOS mode only the submap's (launcher, toggle, moving Linux
-    // windows with Super+Ctrl+drag), so every other Super shortcut is Command for macOS.
     // A config reload drops binds set at runtime: they are set again on `configreloaded`.
-    let exe = agent.exe.display().to_string();
-    let (toggle, launch) = (cfg.toggle_key.trim().to_string(), cfg.launcher_key.trim().to_string());
-    let binds = vec![
-        format!("bind {toggle}, exec, {exe} mode toggle"),
-        format!("submap {SUBMAP}"),
-        format!("bind {toggle}, exec, {exe} mode toggle"),
-        format!("bind {launch}, exec, {exe} session launcher"),
-        "bindm SUPER CTRL, mouse:272, movewindow".into(),
-        "bindm SUPER CTRL, mouse:273, resizewindow".into(),
-        "submap reset".into(),
-    ];
-    hypr::keywords(&binds);
+    agent.apply_binds(*agent.mode.lock().unwrap(), true);
 
     // Windows that exist already.
     for c in hypr::clients() {
@@ -664,7 +682,7 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
             "closewindow" => { agent.windows.lock().unwrap().remove(&format!("0x{data}")); }
             "configreloaded" => {
                 log::info!("session: Hyprland reloaded its config, setting the binds again");
-                hypr::keywords(&binds);
+                agent.apply_binds(*agent.mode.lock().unwrap(), true);
                 if *agent.mode.lock().unwrap() == Mode::MacOs { hypr::batch(&[format!("submap {SUBMAP}")]); }
             }
             "movewindowv2" => {

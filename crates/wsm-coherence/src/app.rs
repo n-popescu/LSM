@@ -101,6 +101,8 @@ pub struct State {
     as_window: bool,
     /// Apps mode: Ctrl acts as Command (Ctrl+C copies in macOS apps, as in Linux ones).
     swap_ctrl_cmd: bool,
+    /// Keep the host's cursor over macOS surfaces (`--host-cursor`).
+    host_cursor: bool,
     /// The desktop surface asked for the keyboard (`focus`); hand it back once it has it.
     exclusive: bool,
     pointer: Option<wl_pointer::WlPointer>,
@@ -447,8 +449,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             E::Enter { serial, surface, surface_x, surface_y } => {
                 s.ptr_win = s.by_surface.get(&surface.id()).copied();
                 s.ptr_xy = (surface_x, surface_y);
-                // macOS draws its own cursor into the framebuffer: hide the host's.
-                p.set_cursor(serial, None, 0, 0);
+                // macOS draws its own cursor into the framebuffer: hide the host's. Not on reims-vgpu,
+                // whose hardware cursor isn't in the framebuffer (`--host-cursor`).
+                if !s.host_cursor { p.set_cursor(serial, None, 0, 0); }
                 s.send_pointer();
             }
             E::Leave { .. } => s.ptr_win = None,
@@ -528,6 +531,9 @@ pub struct Opts {
     pub control: bool,
     /// In apps mode, Ctrl and Command (Super) trade places.
     pub swap_ctrl_cmd: bool,
+    /// Keep the host's cursor over macOS surfaces: macOS on reims-vgpu uses a hardware cursor, which
+    /// never reaches the VNC framebuffer, so hiding the host's left no cursor at all.
+    pub host_cursor: bool,
 }
 
 pub fn run(o: Opts) -> Result<()> {
@@ -569,7 +575,7 @@ pub fn run(o: Opts) -> Result<()> {
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
         outputs: Vec::new(),
         desktop_output: if o.fake.is_some() { None } else { wsm_core::hypr::guest_monitor_name() },
-        mode: o.mode, as_window: o.window, swap_ctrl_cmd: o.swap_ctrl_cmd, exclusive: false,
+        mode: o.mode, as_window: o.window, swap_ctrl_cmd: o.swap_ctrl_cmd, host_cursor: o.host_cursor, exclusive: false,
         pointer: None, keyboard: None,
         wins: HashMap::new(), by_surface: HashMap::new(),
         fb: fb.clone(), rfb, ssh: o.ssh.clone(), geom, guest: Vec::new(),

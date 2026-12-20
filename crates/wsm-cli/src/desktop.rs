@@ -75,7 +75,9 @@ pub fn start(name: &str, o: Opts) -> Result<i32> {
                     // Our own viewer: damage-only copies, follows the patched QEMU's refresh rate.
                     let log = std::fs::File::create(d.logs().join("viewer.log"))?;
                     use std::os::unix::process::CommandExt;
+                    let gpu = crate::target_for(name).map(|(m, _)| m.gpu).unwrap_or(false);
                     let child = Command::new(&coh).arg("--vnc").arg(&sock).args(["--mode", "desktop", "--window"])
+                        .args(gpu.then_some("--host-cursor"))
                         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).process_group(0).spawn()?;
                     log::info!("gui start '{name}': wsm-coherence desktop window (pid {})", child.id());
                     child.id()
@@ -152,6 +154,7 @@ pub fn apps(name: &str, clipboard: bool) -> Result<i32> {
         use std::os::unix::process::CommandExt;
         let child = Command::new(exe)
             .arg("--vnc").arg(d.vnc_sock()).args(["--ssh-port", &m.ssh_port.to_string(), "--user", &m.user]).arg("--key").arg(&key)
+            .args(m.gpu.then_some("--host-cursor"))
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).process_group(0).spawn()?;
         std::fs::write(coherence_pid(&d), child.id().to_string())?;
         log::info!("gui apps '{name}': wsm-coherence started (pid {})", child.id());

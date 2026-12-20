@@ -38,7 +38,7 @@ fn run() -> anyhow::Result<()> {
     let mut a = args.into_iter();
     let (mut vnc, mut port, mut user, mut key, mut fake, mut dump, mut stats, mut exit_after) =
         (None, None, None, None, None, None, false, None);
-    let (mut mode, mut control, mut window, mut swap) = (app::Mode::Apps, false, false, false);
+    let (mut mode, mut control, mut window, mut swap, mut host_cursor) = (app::Mode::Apps, false, false, false, false);
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or_else(|| anyhow::anyhow!("{k} needs a value"));
         match k.as_str() {
@@ -53,6 +53,7 @@ fn run() -> anyhow::Result<()> {
             "--control" => control = true,
             "--window" => window = true,
             "--swap-ctrl-cmd" => swap = true,
+            "--host-cursor" => host_cursor = true,
             "--exit-after" => exit_after = Some(std::time::Duration::from_secs_f64(v()?.parse()?)),
             _ => anyhow::bail!("unknown argument {k}"),
         }
@@ -69,7 +70,7 @@ fn run() -> anyhow::Result<()> {
         "give --ssh-port/--user/--key (or --fake for tests)");
     log::info!("{:?} mode{}: display {}, geometry from {}", mode, if control { " (switchable)" } else { "" }, vnc.display(),
         ssh.as_ref().map(|s| format!("SSH port {}", s.port)).unwrap_or_else(|| "--fake".into()));
-    app::run(app::Opts { vnc, ssh, fake, dump, stats, exit_after, mode, window, control, swap_ctrl_cmd: swap })
+    app::run(app::Opts { vnc, ssh, fake, dump, stats, exit_after, mode, window, control, swap_ctrl_cmd: swap, host_cursor })
 }
 
 /// Prints `PORT TOKEN` once serving, then captures until the window goes away.
