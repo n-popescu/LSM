@@ -40,11 +40,16 @@ kill $v 2>/dev/null || true
 echo "== proxies"
 # A Linux window's stand-in: placed where the agent says, then moved, resized, minimised, restored
 # and closed through AppKit (--selftest), each of which must come back as an event.
-{ echo '{"op":"set","id":"0xa","title":"CI Linux proxy","x":200,"y":150,"w":640,"h":400}'; sleep 10; } \
-    | "$bin" proxies --selftest > "$work/prox.out" 2> "$work/prox.log" &
+mkfifo "$work/prox.in"
+"$bin" proxies --selftest < "$work/prox.in" > "$work/prox.out" 2> "$work/prox.log" &
 px=$!
-sleep 1
-"$bin" windows --once > "$work/w3.json"
+exec 7> "$work/prox.in"
+echo '{"op":"set","id":"0xa","title":"CI Linux proxy","x":200,"y":150,"w":640,"h":400}' >&7
+for _ in $(seq 25); do
+    sleep 0.2
+    "$bin" windows --once > "$work/w3.json"
+    grep -q 'CI Linux proxy' "$work/w3.json" && break
+done
 python3 -c "
 import json,sys
 w=[x for x in json.load(open(sys.argv[1])) if x['title']=='CI Linux proxy']
@@ -54,6 +59,9 @@ x=w[0]
 # CGWindowList bounds hold the title bar above the content rect the agent gave.
 assert x['x']==200 and x['w']==640 and x['y']+x['h']==550 and x['h']>400, 'proxy at the wrong place'
 " "$work/w3.json"
+echo '{"op":"selftest","id":"0xa"}' >&7
+sleep 9
+exec 7>&-
 wait $px || true
 cat "$work/prox.log"; cat "$work/prox.out"
 python3 -c "

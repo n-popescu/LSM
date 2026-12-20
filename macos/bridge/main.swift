@@ -15,7 +15,7 @@
 //       icon, with its real image and its menu, from the host's app bridge (tray/list every 2 s,
 //       trayicon/<id> as PNG when its tag changes). Clicks go back as tray/<id>?p=<entry>.
 //       One instance (~/.wsm/tray.lock). Replaces the text-only JXA "Linux" menu.
-//   wsmbridge proxies [--selftest]
+//   wsmbridge proxies [--selftest]   (--selftest: {"op":"selftest","id"} drives that proxy, for CI)
 //       Linux windows as macOS knows them, in macOS mode: for each, a real macOS window (title bar,
 //       traffic lights, shadow) whose transparent content area lies exactly under the Linux window
 //       (Hyprland draws it on top of the macOS desktop). JSON lines in from the session agent:
@@ -629,7 +629,6 @@ final class Proxies: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 applying = false
             }
             if !win.isVisible && !win.isMiniaturized { applying = true; win.orderFront(nil); applying = false }
-            if selftest && events.count == 1 { runSelftest(win) }
         case "remove":
             if let win = wins.removeValue(forKey: id) {
                 win.delegate = nil
@@ -642,6 +641,8 @@ final class Proxies: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             win.makeKeyAndOrderFront(nil)
             applying = false
+        case "selftest":
+            if selftest, let win = wins[id] { runSelftest(win) }
         default:
             break
         }

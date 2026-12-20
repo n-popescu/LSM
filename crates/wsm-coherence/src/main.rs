@@ -20,6 +20,8 @@ mod gpu;
 mod keys;
 #[cfg(target_os = "linux")]
 mod rfb;
+#[cfg(target_os = "linux")]
+mod tile;
 
 #[cfg(target_os = "linux")]
 fn main() {

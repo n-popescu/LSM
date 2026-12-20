@@ -91,7 +91,30 @@ fn hyprctl_as(args: &[&str], quiet: bool) -> Option<String> {
 }
 
 fn json(args: &[&str]) -> Option<Value> {
+    // A read-only query (`clients -j`) goes straight to Hyprland's request socket: no hyprctl
+    // process each time, which the proxies' sync loop and the session agent ask many times a second.
+    if let [what, "-j"] = args && let Some(v) = socket_query(&format!("j/{what}")).and_then(|t| serde_json::from_str(&t).ok()) {
+        return Some(v);
+    }
     serde_json::from_str(&hyprctl(args)?).ok()
+}
+
+/// One request on Hyprland's socket (`$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock`): what
+/// `hyprctl` sends, answered until the socket closes.
+#[cfg(not(unix))]
+fn socket_query(_req: &str) -> Option<String> { None }
+
+#[cfg(unix)]
+fn socket_query(req: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let sig = instance()?.signature;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)?;
+    let mut s = std::os::unix::net::UnixStream::connect(dir.join("hypr").join(sig).join(".socket.sock")).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.write_all(req.as_bytes()).ok()?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok()?;
+    (!out.is_empty()).then_some(out)
 }
 
 /// How the compositor takes dispatchers and binds. Hyprland 0.57 with a Lua config (`hyprland.lua`)
@@ -352,6 +375,8 @@ pub struct Client {
     pub size: (i32, i32),
     /// Top-left corner, in the layout's logical pixels.
     pub at: (i32, i32),
+    /// Fullscreen (not merely maximised).
+    pub fullscreen: bool,
 }
 
 pub fn clients() -> Vec<Client> {
@@ -365,6 +390,7 @@ pub fn clients() -> Vec<Client> {
         pid: c["pid"].as_i64().unwrap_or(0),
         size: (c["size"][0].as_i64().unwrap_or(0) as i32, c["size"][1].as_i64().unwrap_or(0) as i32),
         at: (c["at"][0].as_i64().unwrap_or(0) as i32, c["at"][1].as_i64().unwrap_or(0) as i32),
+        fullscreen: match &c["fullscreen"] { Value::Bool(b) => *b, Value::Number(n) => n.as_u64().unwrap_or(0) >= 2, _ => false },
     }).collect()).unwrap_or_default()
 }
 

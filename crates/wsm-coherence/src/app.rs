@@ -45,6 +45,18 @@ struct Gpu {
     frames: u64,
     presents: u64,
     worst_draw_us: u32,
+    /// The slowest GPU copy (`tiler`) since the last stats line.
+    worst_copy_us: u32,
+    /// The surface the buffers were last attached to: a new desktop surface (a mode switch, an
+    /// output gone) gets no release for buffers its predecessor held, so they are free again.
+    attached_to: Option<ObjectId>,
+    /// Since when no frame could be shown (a frame callback or every buffer still out), logged once.
+    stalled: Option<Instant>,
+    /// When the compositor cannot show the exporter's layout: the GPU copy into buffers it can,
+    /// which `bufs` and `busy` are then; `ready` and `asked` stay the exporter's buffers.
+    tiler: Option<crate::tile::Tiler>,
+    sources: usize,
+    next_source: usize,
 }
 
 impl Gpu {
@@ -53,7 +65,13 @@ impl Gpu {
     /// Ask the exporter for the next frame in a buffer nobody holds.
     fn ask(&mut self) -> Result<()> {
         if !self.live() || self.asked.is_some() || self.ready.is_some() { return Ok(()); }
-        if let Some(i) = (0..self.bufs.len()).find(|&i| !self.busy[i]) {
+        if self.tiler.is_some() {
+            // Each frame is copied out as it is attached: every exporter buffer is free.
+            let i = self.next_source % self.sources.max(1);
+            self.next_source = i + 1;
+            gpu::ask(&self.sock, i)?;
+            self.asked = Some(i);
+        } else if let Some(i) = (0..self.bufs.len()).find(|&i| !self.busy[i]) {
             gpu::ask(&self.sock, i)?;
             self.asked = Some(i);
         }
@@ -64,6 +82,7 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         for b in self.bufs.iter().flatten() { b.destroy(); }
+        self.tiler = None;
     }
 }
 
@@ -135,6 +154,8 @@ pub struct State {
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+    /// What the compositor takes as dma-bufs: (fourcc, modifier).
+    dmabuf_mods: Vec<(u32, u64)>,
     gpu: Option<Gpu>,
     /// Every output and its name (wl_output v4 `name`), to put the desktop layer on the right one.
     outputs: Vec<(wl_output::WlOutput, String)>,
@@ -314,12 +335,26 @@ impl State {
         for old in g.bufs.drain(..).flatten() { old.destroy(); }
         log::info!("GPU frames: {} dma-bufs of {}x{} (fourcc {:#x}, modifier {:#x}, stride {})", b.fds.len(), b.width, b.height, b.fourcc, b.modifier, b.stride);
         g.size = (b.width, b.height);
-        g.bufs = vec![None; b.fds.len()];
-        g.busy = vec![false; b.fds.len()];
         (g.ready, g.asked) = (None, None);
-        for (i, fd) in b.fds.iter().enumerate() {
+        g.tiler = None;
+        g.sources = b.fds.len();
+        let shown: Vec<u64> = self.dmabuf_mods.iter().filter(|m| m.0 == b.fourcc).map(|m| m.1).collect();
+        let planes: Vec<(OwnedFd, u32, u32, u64)> = if shown.contains(&b.modifier) {
+            b.fds.into_iter().map(|fd| (fd, b.stride, b.offset, b.modifier)).collect()
+        } else {
+            let node = std::env::var_os("WSM_RENDER_NODE").map(std::path::PathBuf::from).unwrap_or_else(|| "/dev/dri/renderD128".into());
+            let sources: Vec<crate::tile::Plane> = b.fds.iter().map(|fd| crate::tile::Plane { fd, stride: b.stride, offset: b.offset, modifier: b.modifier }).collect();
+            let (tiler, targets) = crate::tile::Tiler::new(&node, (b.width, b.height), b.fourcc, &sources, 3, &shown)
+                .context("the compositor does not take the exporter's layout, and the GPU copy into one it takes failed")?;
+            log::info!("GPU frames: the compositor takes no modifier {:#x}: each frame is copied on the GPU into modifier {:#x}", b.modifier, targets[0].modifier);
+            g.tiler = Some(tiler);
+            targets.into_iter().map(|t| (t.fd, t.stride, t.offset, t.modifier)).collect()
+        };
+        g.bufs = vec![None; planes.len()];
+        g.busy = vec![false; planes.len()];
+        for (i, (fd, stride, offset, modifier)) in planes.iter().enumerate() {
             let p = dm.create_params(qh, i);
-            p.add(fd.as_fd(), 0, b.offset, b.stride, (b.modifier >> 32) as u32, b.modifier as u32);
+            p.add(fd.as_fd(), 0, *offset, *stride, (modifier >> 32) as u32, *modifier as u32);
             p.create(b.width, b.height, b.fourcc, zwp_linux_buffer_params_v1::Flags::empty());
         }
         Ok(())
@@ -366,7 +401,34 @@ impl State {
         if !g.live() || self.mode != Mode::Desktop { return false; }
         let Some(win) = self.wins.get_mut(&DESKTOP_KEY) else { return true };
         if (win.host.rect.w, win.host.rect.h) != g.size { return true; }
-        if win.configured && !win.frame_pending && let Some(i) = g.ready.take() {
+        if g.attached_to.as_ref() != Some(&win.surface.id()) {
+            if g.attached_to.is_some() { g.busy.iter_mut().for_each(|b| *b = false); }
+            g.attached_to = Some(win.surface.id());
+        }
+        let blocked = win.frame_pending || (g.ready.is_none() && g.asked.is_none() && g.busy.iter().all(|b| *b));
+        match (&g.stalled, blocked && win.configured) {
+            (None, true) => g.stalled = Some(Instant::now()),
+            (Some(t), true) if t.elapsed() > Duration::from_secs(1) => {
+                log::info!("GPU frames: none shown for 1 s ({}): the desktop is covered, or the compositor holds the buffers",
+                    if win.frame_pending { "no frame callback" } else { "every buffer still out" });
+                g.stalled = Some(Instant::now() + Duration::from_secs(3600));
+            }
+            (Some(_), false) => g.stalled = None,
+            _ => {}
+        }
+        if win.configured && !win.frame_pending && let Some(src) = g.ready {
+            let i = match &g.tiler {
+                None => src,
+                Some(t) => {
+                    // No free buffer: the frame waits for a release.
+                    let Some(i) = (0..g.bufs.len()).find(|&i| !g.busy[i]) else { return true };
+                    let started = Instant::now();
+                    if let Err(e) = t.copy(src, i) { self.gpu_lost(&format!("{e:#}")); return true; }
+                    g.worst_copy_us = g.worst_copy_us.max(started.elapsed().as_micros() as u32);
+                    i
+                }
+            };
+            g.ready = None;
             let Some(buf) = g.bufs[i].as_ref() else { return true };
             win.surface.attach(Some(buf), 0, 0);
             win.surface.damage_buffer(0, 0, g.size.0, g.size.1);
@@ -606,7 +668,13 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, usize> for Sta
     ]);
 }
 
-delegate_noop!(State: ignore zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1);
+impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for State {
+    fn event(s: &mut Self, _: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, e: zwp_linux_dmabuf_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let zwp_linux_dmabuf_v1::Event::Modifier { format, modifier_hi, modifier_lo } = e {
+            s.dmabuf_mods.push((format, (u64::from(modifier_hi) << 32) | u64::from(modifier_lo)));
+        }
+    }
+}
 
 impl Dispatch<wl_callback::WlCallback, u64> for State {
     fn event(s: &mut Self, _: &wl_callback::WlCallback, e: wl_callback::Event, key: &u64, _: &Connection, qh: &QueueHandle<Self>) {
@@ -760,6 +828,7 @@ pub fn run(o: Opts) -> Result<()> {
         layer_shell: globals.bind(&qh, 1..=4, ()).ok(),
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
         dmabuf: globals.bind(&qh, 3..=3, ()).ok(),
+        dmabuf_mods: Vec::new(),
         gpu: None,
         outputs: Vec::new(),
         desktop_output: if o.fake.is_some() { None } else { wsm_core::hypr::guest_monitor_name() },
@@ -782,7 +851,7 @@ pub fn run(o: Opts) -> Result<()> {
         match gpu::connect(path) {
             Ok(sock) if s.dmabuf.is_some() => {
                 log::info!("GPU frames from {}", path.display());
-                s.gpu = Some(Gpu { sock, size: (0, 0), bufs: Vec::new(), busy: Vec::new(), ready: None, asked: None, frames: 0, presents: 0, worst_draw_us: 0 });
+                s.gpu = Some(Gpu { sock, size: (0, 0), bufs: Vec::new(), busy: Vec::new(), ready: None, asked: None, frames: 0, presents: 0, worst_draw_us: 0, worst_copy_us: 0, attached_to: None, stalled: None, tiler: None, sources: 0, next_source: 0 });
             }
             Ok(_) => log::warn!("the compositor has no zwp_linux_dmabuf_v1: VNC frames"),
             Err(e) => log::info!("no GPU frames ({e:#}): VNC frames"),
@@ -853,7 +922,8 @@ pub fn run(o: Opts) -> Result<()> {
             if let Some(g) = s.gpu.as_mut() {
                 line += &format!("; GPU: {:.0} frames/s, guest {:.0} presents/s, slowest draw {:.2} ms",
                     (g.frames - last_frames) as f64 / secs, g.presents.saturating_sub(last_presents) as f64 / secs, g.worst_draw_us as f64 / 1000.0);
-                (last_frames, last_presents, g.worst_draw_us) = (g.frames, g.presents, 0);
+                if g.tiler.is_some() { line += &format!(", slowest copy {:.2} ms", g.worst_copy_us as f64 / 1000.0); }
+                (last_frames, last_presents, g.worst_draw_us, g.worst_copy_us) = (g.frames, g.presents, 0, 0);
             }
             if o.stats { eprintln!("wsm-coherence: {line}"); }
             log::debug!("{line}");

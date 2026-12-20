@@ -445,7 +445,8 @@ impl Agent {
         if *self.mode.lock().unwrap() == Mode::MacOs {
             let c = hypr::clients().into_iter().find(|c| c.address == addr);
             if let Some(c) = &c && c.workspace != MAC_WS {
-                if let Some(w) = self.windows.lock().unwrap().get_mut(addr) && w.home.is_none() {
+                // A window minimised from its proxy came from here: that is no home to go back to.
+                if let Some(w) = self.windows.lock().unwrap().get_mut(addr) && w.home.is_none() && c.workspace != crate::proxies::MINIMIZED {
                     w.home = Some((c.workspace.clone(), c.floating));
                     w.workspace = MAC_WS.into();
                 }

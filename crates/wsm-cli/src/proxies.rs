@@ -196,9 +196,19 @@ pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
                 if !n.is_multiple_of(3) { continue; }
                 let Some(map) = *sh.map.lock().unwrap() else { continue };
                 let clients = hypr::clients();
+                // A minimised window back on the macOS workspace (its Dock icon, the launcher) is
+                // restored: its proxy comes out of the Dock too.
+                let mut back = Vec::new();
+                sh.minimized.lock().unwrap().retain(|id| {
+                    let returned = clients.iter().any(|c| &c.address == id && c.workspace == crate::session::MAC_WS);
+                    if returned { back.push(json!({"op": "front", "id": id})); }
+                    !returned
+                });
                 let minimized = sh.minimized.lock().unwrap().clone();
+                // Fullscreen windows (games) get none: a title bar above the screen's top would only
+                // have macOS push the proxy down, and back again.
                 let now: Vec<(String, String, R)> = clients.iter()
-                    .filter(|c| !is_ours(&c.class) && c.floating
+                    .filter(|c| !is_ours(&c.class) && c.floating && !c.fullscreen
                         && (c.workspace == crate::session::MAC_WS || (c.workspace == MINIMIZED && minimized.contains(&c.address))))
                     .map(|c| (c.address.clone(), c.title.clone(), map.to_guest(c.at, c.size)))
                     .collect();
@@ -211,6 +221,7 @@ pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
                 // Minimised windows keep their proxy, minimised in the Dock, and no new geometry.
                 let shown: Vec<_> = now.iter().filter(|(id, _, _)| !minimized.contains(id)).cloned().collect();
                 let mut lines = diff(&mut sent, &now, &held.iter().chain(minimized.iter()).cloned().collect());
+                lines.extend(back);
                 sh.minimized.lock().unwrap().retain(|id| now.iter().any(|(a, _, _)| a == id));
                 // Hyprland's focus brings the proxy to the front in macOS.
                 let active = hypr::active_window();

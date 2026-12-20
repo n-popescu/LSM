@@ -298,19 +298,30 @@ then uploads (wl_shm full-frame commits top out at 174-175/s on the 180 Hz monit
 
 Now: `packaging/arch/reims/gpu-export.patch` adds `graphics/export.rs` to reims-vgpu. With
 `REIMS_VGPU_EXPORT_SOCKET` (wsm sets `<instance>/gpu.sock` for GPU instances without
-`gpu_window`) a thread draws display 0 into three exported linear BGRA8 dma-bufs and tells the
+`gpu_window`) a thread draws display 0 into three exported linear XRGB8888 dma-bufs and tells the
 client which one holds the next frame (wire format in the file's doc). wsm-coherence `--gpu SOCK`
 (`gpu.rs`) imports them with `zwp_linux_dmabuf_v1` and attaches them to the desktop surface,
 paced by frame callbacks; VNC then carries input only. In desktop mode coherence stops asking for
 VNC frames, and the patched VNC refresh skips the read-back while no client asks, so QEMU
 reads nothing. Apps mode still crops the VNC framebuffer.
 
-Measured without macOS: Hyprland presents a dma-buf at 180/s (linear and NVIDIA block-linear
-both imported, though Hyprland lists no LINEAR modifier); coherence with the real exporter in a
-bare QEMU runs at 176-178 frames/s. NVIDIA renders no linear image, so rt uses its copy form (a
-GPU-side copy into the dma-buf, microseconds). The stats line (`wsm-coherence --stats`, or
-coherence.log at debug every 10 s) shows `GPU: N frames/s, guest M presents/s, slowest draw`:
-with macOS running, guest presents/s is the rate macOS itself draws, the ceiling of the rest.
+Linear frames on NVIDIA: EGL lists LINEAR XR24 as `external_only` (sample only), Hyprland leaves
+it out of its `zwp_linux_dmabuf_v1` modifiers, takes such a buffer anyway and shows **black**: an
+earlier "180/s" was black frames. So coherence (`tile.rs`) checks the advertised modifiers and,
+when the exporter's is missing, copies each frame on the GPU (EGL + GBM opened with `dlopen`, one
+draw sampling the linear buffer as an external texture) into three GBM buffers in an advertised
+layout (`0x300000000e08014` here). The copy takes 0.86 ms at worst; failing, coherence falls back
+to VNC frames. `WSM_RENDER_NODE` picks the render node (default `/dev/dri/renderD128`).
+
+Measured without macOS, in a bare QEMU with the real exporter: 179 frames/s on the 180 Hz
+monitor, copy included. `REIMS_VGPU_EXPORT_TEST=1` makes the exporter draw a colour that changes
+every frame instead of the display (black with no guest); sampled on screen with `grim`, the
+colours changed every sample, so those are distinct frames, not repeated ones. The exporter wakes
+on a condvar at each present (no polling) and draws on an unshared queue. The stats line
+(`wsm-coherence --stats`, or coherence.log at debug every 10 s) shows `GPU: N frames/s, guest M
+presents/s, slowest draw, slowest copy`: with macOS running, guest presents/s is the rate macOS
+itself draws, the ceiling of the rest. When no frame can be shown for 1 s, coherence.log says why
+(no frame callback: the desktop layer is covered; or every buffer still with the compositor).
 
 ### D. Smaller items
 

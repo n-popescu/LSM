@@ -85,7 +85,7 @@
          }
 --- a/crates/reims-vgpu/src/graphics/export.rs
 +++ b/crates/reims-vgpu/src/graphics/export.rs
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,411 @@
 +//! wsm: display 0's frames handed to one Wayland client as dma-bufs, with no read-back.
 +//!
 +//! **Why.** A read ([`super::read`]) draws the display into a texture, copies it to a staging
@@ -124,7 +124,11 @@
 +use reims_vgpu_graphics::Screen;
 +use reims_vgpu_graphics::display::offered_in_room;
 +use reims_vgpu_graphics::region::Region;
-+use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
++use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
++use reims_vgpu_vulkan::core::platform::descriptor::RenderPassDescriptor as _;
++use reims_vgpu_vulkan::core::platform::render::{RenderCmd, RenderEncoder as _};
++use reims_vgpu_vulkan::core::platform::types::ClearColor;
++use reims_vgpu_vulkan::core::platform::values::ColorAttachmentSet;
 +use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
 +use reims_vgpu_vulkan::core::platform::resource::{
 +    ExportedSurface, SurfaceDesc, SurfaceHandle, SurfacePlaneDesc,
@@ -222,6 +226,7 @@
 +    let mut set: Option<Set<P>> = None;
 +    let mut sent = u64::MAX;
 +    let mut last = Instant::now() - AT_LEAST;
++    let mut drawn_frames = 0u64;
 +    loop {
 +        let mode = offered_in_room(s.screen.mode(), s.displays);
 +        let (width, height) = (mode.width, mode.height);
@@ -284,7 +289,7 @@
 +        let started = Instant::now();
 +        let drawn = crate::entry::run(|_| {
 +            let draw = draw.get()?.as_ref()?;
-+            t.draw(draw, index)
++            if test_pattern() { t.draw_test(s, draw, index, drawn_frames) } else { t.draw(draw, index) }
 +        });
 +        if drawn.is_none() {
 +            log::warn!(target: "reims_vgpu::graphics", "wsm export: a draw failed; the client keeps its frame");
@@ -300,6 +305,7 @@
 +        }
 +        sent = presents;
 +        last = Instant::now();
++        drawn_frames += 1;
 +    }
 +}
 +
@@ -376,6 +382,38 @@
 +            Some(command_buffer.status())
 +        })?;
 +        (status != CommandBufferStatus::ERROR).then_some(())
++    }
++}
++
++/// `REIMS_VGPU_EXPORT_TEST=1`: each frame a flat colour that changes every frame instead of the
++/// display, which shows on the client's surface whether new frames arrive (the display is black
++/// with no guest).
++fn test_pattern() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("REIMS_VGPU_EXPORT_TEST").is_some_and(|v| v == "1"))
++}
++
++impl<P: ApiPlatform> Set<P> {
++    /// [`test_pattern`]'s frame `n` into buffer `index`.
++    fn draw_test(&self, s: &Shared<P>, draw: &ScanoutDraw<P>, index: usize, n: u64) -> Option<()> {
++        let surface = self.surfaces.get(index)?;
++        let texture = surface.planes.first()?;
++        let _ = surface.memory.external_writes_done();
++        let c = |k: u64| ((n.wrapping_mul(k)) % 256) as f64 / 255.0;
++        let command_buffer = no_catch(draw.queue.command_buffer(OnFault::Die))?;
++        let pass = s.platform.render_pass_descriptor();
++        no_catch(pass.set_color_attachment(OnFault::Die, 0, &ColorAttachmentSet {
++            texture: Some(Some(texture)),
++            load_action: Some(2),
++            store_action: Some(1),
++            clear_color: Some(ClearColor { red: c(37), green: c(73), blue: c(151), alpha: 1.0 }),
++            ..ColorAttachmentSet::default()
++        }));
++        let encoder = no_catch(command_buffer.render_encoder(OnFault::Die, &pass))?;
++        no_catch(encoder.encode(OnFault::Die, RenderCmd::EndEncoding));
++        no_catch(command_buffer.commit(OnFault::Die));
++        no_catch(command_buffer.wait_until_completed(OnFault::Die));
++        (command_buffer.status() != CommandBufferStatus::ERROR).then_some(())
 +    }
 +}
 +
