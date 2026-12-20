@@ -102,8 +102,9 @@ Later the same day, after the owner ran the root steps (`ignore_msrs`, packages,
   `runtime/qemu`; `display = "viewer"` in config.toml (the VM survives logging out).
 - reims-vgpu built with `meson` from a private venv (`~/.cache/wsm/meson-venv`), since the script
   insists on a `meson` command and Arch's isn't installed.
-- Installer: Tahoe **26.7.4 (25G429)** `InstallAssistant.pkg` (18,391,199,226 bytes, SHA-1
-  `13c7d3da6ab7f7628d088bcb9eb3702bea408294` from Apple's catalog, product 142-74223) from
+- Installer: Tahoe **26.7.4 (25G429)** `InstallAssistant.pkg` (18,391,199,226 bytes, product
+  142-74223; verified against Apple's chunklist `InstallAssistant.pkg.integrityDataV1`, 1754
+  SHA-256 chunks; the catalog's `Digest` is *not* a SHA-1 of the whole file) from
   swcdn.apple.com in `~/.cache/wsm-downloads/tahoe-26.7.4-25G429/`. 26.4+ for the GPU; 27.x drops
   Intel. The builder has never run on it.
 
