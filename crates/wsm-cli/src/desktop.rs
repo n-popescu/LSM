@@ -99,7 +99,7 @@ pub fn stop(name: &str) -> Result<i32> {
         && qemu_has_gtk(pid) && hypr::available() && let Some(w) = hypr::window_of(pid) {
         hypr::hide(&w);
     }
-    for f in [viewer_pid(&d), clip_pid(&d), coherence_pid(&d)] {
+    for f in [viewer_pid(&d), clip_pid(&d), coherence_pid(&d)].into_iter().chain(linux_pids(&d)) {
         if let Some(p) = read_pid(&f) { provider::kill(p); }
         let _ = std::fs::remove_file(f);
     }
@@ -139,6 +139,49 @@ pub fn apps(name: &str, clipboard: bool) -> Result<i32> {
     if clipboard { start_clip_sync(name, &d); }
     println!("macOS apps as Hyprland windows in {:.1}s (`wsm gui stop` ends it; log: {})",
         t0.elapsed().as_secs_f64(), d.logs().join("coherence.log").display());
+    Ok(0)
+}
+
+fn linux_pids(d: &InstanceDirs) -> Vec<PathBuf> {
+    std::fs::read_dir(&d.root).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("linux-") && n.to_string_lossy().ends_with(".pid")))
+        .collect()
+}
+
+/// Linux window -> macOS: capture it (hyprland-toplevel-export, works on hidden workspaces), serve it
+/// on loopback, open it in Safari in the guest at 10.0.2.2.
+pub fn linux_window(name: &str, sel: Option<String>, fps: u32, stop: bool) -> Result<i32> {
+    let d = dirs(name)?;
+    if stop {
+        for p in linux_pids(&d) {
+            if let Some(pid) = read_pid(&p) { provider::kill(pid); }
+            let _ = std::fs::remove_file(p);
+        }
+        println!("stopped Linux window streams");
+        return Ok(0);
+    }
+    anyhow::ensure!(hypr::available(), "needs a Hyprland session (hyprctl)");
+    let sel = sel.context("which window? give part of its class or title (see `hyprctl clients`)")?;
+    let (addr, title, class) = hypr::find_window(&sel).with_context(|| format!("no Hyprland window matches '{sel}'"))?;
+    crate::ensure_running(name, true)?;
+    let pidf = d.root.join(format!("linux-{}.pid", addr.trim_start_matches("0x")));
+    anyhow::ensure!(read_pid(&pidf).is_none(), "'{title}' is already shown in macOS");
+    let exe = std::env::current_exe()?.with_file_name("wsm-coherence");
+    anyhow::ensure!(exe.exists(), "{} not found next to wsm", exe.display());
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    let log = std::fs::File::create(d.logs().join(format!("linux-window-{class}.log")))?;
+    let mut child = Command::new(exe).args(["--export", &addr, "--title", &format!("{title} (Linux)"), "--fps", &fps.to_string()])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(log).process_group(0).spawn()?;
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
+    let (port, token) = line.trim().split_once(' ').context("exporter did not start (see its log)")?;
+    std::fs::write(&pidf, child.id().to_string())?;
+    let url = format!("http://10.0.2.2:{port}/{token}/");
+    // Open in the logged-in user's GUI session.
+    let open = format!("if sudo -n true 2>/dev/null; then sudo -n launchctl asuser \"$(id -u)\" open -a Safari '{url}'; else open -a Safari '{url}'; fi");
+    crate::pooled_exec(name, vec![open], false)?;
+    println!("'{title}' ({class}) is showing in macOS Safari; type there to control it. `wsm linux-window --stop` ends it.");
     Ok(0)
 }
 

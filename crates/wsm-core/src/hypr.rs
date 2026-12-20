@@ -40,6 +40,21 @@ pub fn window_of(pid: u32) -> Option<Window> {
     })
 }
 
+/// A window whose class or title contains `sel` (case-insensitive), or whose address is `sel`:
+/// (address, title, class).
+pub fn find_window(sel: &str) -> Option<(String, String, String)> {
+    let clients = json(&["clients", "-j"])?;
+    let s = sel.to_lowercase();
+    clients.as_array()?.iter().find(|c| {
+        let f = |k: &str| c[k].as_str().unwrap_or_default().to_lowercase();
+        f("address") == s || f("class").contains(&s) || f("title").contains(&s)
+    }).map(|c| (
+        c["address"].as_str().unwrap_or_default().to_string(),
+        c["title"].as_str().unwrap_or_default().to_string(),
+        c["class"].as_str().unwrap_or_default().to_string(),
+    ))
+}
+
 /// Wait for `pid` to map a window (QEMU's GTK window appears ~100 ms after start).
 pub fn wait_window(pid: u32, limit: Duration) -> Option<Window> {
     let t = Instant::now();

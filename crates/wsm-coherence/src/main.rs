@@ -2,8 +2,12 @@
 //!
 //!   wsm-coherence --vnc SOCK --ssh-port N --user U --key KEY
 //!   wsm-coherence --vnc SOCK --fake '1:0,0,800,600;2:100,100,640,480'   # test without macOS
+//!   wsm-coherence --export 0xADDR --title T [--fps 30] [--quality 80]    # Linux window -> macOS
+//!   wsm-coherence --export-test                                          # synthetic frames
 #[cfg(target_os = "linux")]
 mod app;
+#[cfg(target_os = "linux")]
+mod export;
 #[cfg(target_os = "linux")]
 mod geom;
 #[cfg(target_os = "linux")]
@@ -21,7 +25,9 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn run() -> anyhow::Result<()> {
-    let mut a = std::env::args().skip(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--export" || a == "--export-test") { return run_export(&args); }
+    let mut a = args.into_iter();
     let (mut vnc, mut port, mut user, mut key, mut fake, mut dump, mut stats, mut exit_after) =
         (None, None, None, None, None, None, false, None);
     while let Some(k) = a.next() {
@@ -48,6 +54,37 @@ fn run() -> anyhow::Result<()> {
     };
     anyhow::ensure!(ssh.is_some() || fake.is_some(), "give --ssh-port/--user/--key (or --fake for tests)");
     app::run(app::Opts { vnc, ssh, fake, dump, stats, exit_after })
+}
+
+/// Prints `PORT TOKEN` once serving, then captures until the window goes away.
+#[cfg(target_os = "linux")]
+fn run_export(args: &[String]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let fps: u32 = get("--fps").map(|v| v.parse()).transpose()?.unwrap_or(30);
+    let quality: u8 = get("--quality").map(|v| v.parse()).transpose()?.unwrap_or(80);
+    let title = get("--title").unwrap_or_else(|| "Linux window".into());
+    let shared: export::Shared = Default::default();
+    let token = export::token()?;
+    if args[0] == "--export-test" {
+        let port = export::serve(token.clone(), title, "0x0".into(), shared.clone())?;
+        println!("{port} {token}");
+        std::io::stdout().flush()?;
+        let (w, h) = (640u32, 360u32);
+        for n in 0u32.. {
+            let px: Vec<u8> = (0..w * h).flat_map(|i| { let x = i % w; [((x + n * 4) % 256) as u8, (i / w % 256) as u8, 80, 0] }).collect();
+            export::publish(&shared, export::encode(&px, w, h, w * 4, true, quality)?, w, h);
+            std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / fps as f64));
+        }
+        unreachable!()
+    }
+    let addr = get("--export").ok_or_else(|| anyhow::anyhow!("--export needs a window address"))?;
+    let full = u64::from_str_radix(addr.trim_start_matches("0x"), 16)?;
+    let port = export::serve(token.clone(), title, addr.clone(), shared.clone())?;
+    println!("{port} {token}");
+    std::io::stdout().flush()?;
+    // The protocol's handle is the low 32 bits of Hyprland's window address.
+    export::capture_loop((full & 0xffff_ffff) as u32, fps, quality, shared)
 }
 
 #[cfg(not(target_os = "linux"))]

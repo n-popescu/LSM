@@ -89,6 +89,15 @@ enum Cmd {
         #[arg(long)]
         no_clipboard: bool,
     },
+    /// Show a Linux window inside macOS (Hyprland): streamed live into a Safari window in the guest,
+    /// with keyboard input going back to it. Match by class, title or address; --stop ends all.
+    LinuxWindow {
+        window: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long)]
+        stop: bool,
+    },
     /// Clipboard between the host (Wayland) and macOS: push, pull, or sync (two-way, until the VM stops)
     Clip {
         #[arg(value_parser = ["push", "pull", "sync"])]
@@ -299,6 +308,10 @@ fn run() -> Result<i32> {
         },
         #[cfg(unix)]
         Cmd::Clip { action } => desktop::clip(name, &action),
+        #[cfg(unix)]
+        Cmd::LinuxWindow { window, fps, stop } => desktop::linux_window(name, window, fps, stop),
+        #[cfg(windows)]
+        Cmd::LinuxWindow { .. } => bail!("`wsm linux-window` needs Linux with Hyprland"),
         #[cfg(windows)]
         Cmd::Clip { .. } => bail!("`wsm clip` is Linux-only for now"),
         #[cfg(windows)]
