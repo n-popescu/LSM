@@ -15,6 +15,11 @@
 - `wsm doctor`: kernel 7.2+, `/dev/udmabuf`, Vulkan devices, `vm.max_map_count` on NVIDIA, the build;
   for a running GPU instance, the guest's macOS version (26.4+) and whether the driver loaded.
 - Package: udmabuf loaded at boot, `/dev/udmabuf` for the `kvm` group.
+- Suspend for GPU and passthrough instances: a pause in memory (vCPUs frozen, GPU state kept,
+  instant resume) for `wsm stop`, idle and the session's `on_exit`; status `paused`.
+  `gpu_suspend = "shutdown"` restores the old behaviour.
+- Shutdowns go through the macOS login window, which saves the open apps and windows; macOS is set to
+  reopen them at login, so a cold boot brings the session back.
 
 ### Linux and Arch support
 - KVM host support: Unix sockets for the daemon, QMP, serial and migration; the distribution's QEMU,

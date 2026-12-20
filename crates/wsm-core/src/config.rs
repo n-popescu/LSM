@@ -6,6 +6,7 @@
 //! background = "on-demand"  # on-demand | always | off
 //! audio = "auto"            # auto | off | pipewire | pa | alsa (macOS sound through the host)
 //! gpu_window = false        # GPU instances (Linux): also open reims-vgpu's own Vulkan window
+//! gpu_suspend = "pause"     # pause | shutdown: what suspending a GPU/passthrough instance does
 //!
 //! [session]
 //! instance = "default"
@@ -34,6 +35,10 @@ pub struct Config {
     /// Linux GPU instances: let reims-vgpu open its own window (zero-copy Vulkan) besides the VNC
     /// socket coherence and the viewer read. Off: the device runs headless.
     pub gpu_window: bool,
+    /// GPU and passthrough instances can't be saved to disk (the device blocks migration).
+    /// "pause": suspending freezes the VM in RAM (instant resume, RAM stays used); "shutdown":
+    /// macOS shuts down (apps reopen at the next boot).
+    pub gpu_suspend: String,
     pub session: Session,
 }
 
@@ -56,7 +61,7 @@ pub struct Session {
 }
 
 impl Default for Config {
-    fn default() -> Self { Config { display: "auto".into(), background: "on-demand".into(), audio: "auto".into(), gpu_window: false, session: Session::default() } }
+    fn default() -> Self { Config { display: "auto".into(), background: "on-demand".into(), audio: "auto".into(), gpu_window: false, gpu_suspend: "pause".into(), session: Session::default() } }
 }
 
 impl Default for Session {

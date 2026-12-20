@@ -51,6 +51,9 @@ impl InstanceDirs {
     pub fn migrate_sock(&self) -> PathBuf { self.root.join("migrate.sock") }
     /// Linux desktop display (QEMU's VNC server on an owner-only socket file, never TCP).
     pub fn vnc_sock(&self) -> PathBuf { self.root.join("vnc.sock") }
+    /// Present while the VM is paused in memory (GPU/passthrough instances, which can't be saved):
+    /// holds the Unix time it was paused.
+    pub fn paused(&self) -> PathBuf { self.root.join("paused") }
 }
 
 pub fn runtime_dir(home: &Path) -> PathBuf { home.join("runtime") }

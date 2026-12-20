@@ -548,7 +548,9 @@ fn instance_checks(r: &mut Report, home: &Path, rt: &Runtime) {
             r.fail(format!("'{n}' base"), format!("backing image {} is missing: the instance cannot start", m.base), "restore the base image to that path (instances are overlays on it)");
         }
         let pid = wsm_core::provider::running_pid(&d);
-        let state = if pid.is_some() { "running".to_string() } else if d.state().exists() {
+        let state = if pid.is_some() && d.paused().exists() {
+            format!("paused in memory ({} MiB held; `wsm -n {n} stop --shutdown` frees it)", m.ram_mib)
+        } else if pid.is_some() { "running".to_string() } else if d.state().exists() {
             format!("suspended ({} MB saved)", std::fs::metadata(d.state()).map(|x| x.len() >> 20).unwrap_or(0))
         } else { "stopped".into() };
         let disk = std::fs::metadata(d.disk()).map(|x| x.len() >> 30).unwrap_or(0);
@@ -566,7 +568,7 @@ fn instance_checks(r: &mut Report, home: &Path, rt: &Runtime) {
                 r.warn(format!("'{n}' vCPUs"), format!("{} vCPUs on {cores} physical cores: none left for QEMU's display thread and the host, so no pinning", m.vcpus),
                     format!("recreate with --vcpus {}", cores.saturating_sub(2).max(2)));
             }
-            if let Some(pid) = pid { running_checks(r, &n, &m, &d, pid); }
+            if let Some(pid) = pid && !d.paused().exists() { running_checks(r, &n, &m, &d, pid); }
         }
         if pid.is_none() { disk_check(r, &n, &d, rt); }
         let serial = std::fs::read_to_string(d.logs().join("serial.log")).unwrap_or_default();

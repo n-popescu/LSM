@@ -54,7 +54,7 @@ ported into it. There are three ways to draw macOS:
   [reims-vgpu](https://github.com/tqmane/reims-vgpu), a virtual GPU whose own macOS drivers give macOS
   a Metal device. The host runs that work on your real GPU through Vulkan (NVIDIA, AMD or Intel), so
   macOS gets hardware acceleration on an RTX card. It needs **Linux 7.2+** and **macOS 26.4+** in the
-  guest, and GPU instances can't be suspended
+  guest. GPU instances can't be saved to disk, so suspending pauses them in memory (instant resume)
   ([HYPRLAND.md](docs/HYPRLAND.md#paravirtual-gpu-metal-on-your-gpu-reims-vgpu)).
 - **Software (the default).** The CPU draws macOS. Typing, browsing, office work, Xcode and most
   apps are fine; animations, video editing and Metal apps are slow or unavailable.

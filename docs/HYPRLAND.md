@@ -176,9 +176,21 @@ refresh patch to its QEMU, so coherence windows follow the monitor's refresh rat
 - QEMU runs headless (`REIMS_VGPU_WINDOW=0`). The desktop reaches Hyprland through the VNC socket,
   which costs one read-back copy per frame. `gpu_window = true` in config.toml also opens
   reims-vgpu's own Vulkan window, which shows the full desktop with no copy.
-- **No suspend.** The device blocks migration, so `wsm stop`, idle and `on_exit = "suspend"` shut
-  macOS down cleanly instead (passthrough instances behave the same). Boot to desktop takes a
-  cold boot each time.
+- **Suspend means pause.** The device's state lives in your GPU's driver, outside the VM, so it can't
+  be written to disk (QEMU blocks migration for it). `wsm stop`, idle and `on_exit = "suspend"`
+  therefore **pause** a GPU instance: the vCPUs freeze, macOS and everything on the GPU stay exactly
+  as they were, CPU use drops to zero, and `wsm start` (or switching back to macOS) resumes in well
+  under a second. The guest's RAM stays allocated while paused. `wsm stop --shutdown` frees it,
+  and macOS then shuts down through the login window, so your apps and windows reopen at the next
+  boot. With `gpu_suspend = "shutdown"` in config.toml every suspend becomes that shutdown. A pause
+  doesn't survive a host reboot. It does survive host sleep if the GPU driver keeps video memory
+  across it (NVIDIA: `nvidia-suspend.service` with `NVreg_PreserveVideoMemoryAllocations=1`, the
+  default on Arch). Passthrough instances behave the same.
+- Boots are slower than they look. The first boot compiles macOS's shaders into Vulkan pipelines
+  (cached after that). On NVIDIA, the driver only loads about 29 MB of cached pipelines per process,
+  so the largest Liquid Glass pipelines compile again on every boot, at 14 to 24 s each in
+  upstream's measurements (RTX 3090, RTX 5080 Laptop). Pausing instead of shutting down avoids that
+  entirely.
 - One GPU instance runs at a time.
 - It is young software: upstream lists known issues (some WebGL content, video decode paths). Bugs
   in the device or the guest drivers belong upstream; `wsm logs qemu` holds the device's log.

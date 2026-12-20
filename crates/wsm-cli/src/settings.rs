@@ -183,6 +183,14 @@ pub fn session_script() -> String {
     pgrep -u "$(id -u)" -x Dock >/dev/null 2>&1 && echo "macOS desktop session logged in" || echo "macOS desktop session did not come up"
   fi
 fi
+# A cold boot brings the session back: apps and their windows reopen at login after a shutdown
+# (GPU instances can't be saved to disk, and wsm shuts macOS down through the login window).
+if [ "$(defaults read com.apple.loginwindow TALLogoutSavesState 2>/dev/null)" != 1 ]; then
+  defaults write com.apple.loginwindow TALLogoutSavesState -bool true
+  defaults write com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool true
+  defaults write -g NSQuitAlwaysKeepsWindows -bool true
+  echo "macOS reopens apps and windows after a restart"
+fi
 if [ ! -f ~/.wsm/nolock ]; then
   mkdir -p ~/.wsm
   pw=$(sudo -n cat /var/db/wsm/firstboot-password 2>/dev/null)

@@ -29,7 +29,7 @@ Next:
 
 - Paravirtual GPU on Linux: upstream reims-vgpu is integrated (`wsm create --gpu`). Next: validate on
   real NVIDIA/AMD hosts, present frames to coherence windows without the VNC read-back (dma-buf
-  export from the device to Wayland), and let GPU instances suspend once the device can migrate.
+  export from the device to Wayland), and save GPU instances to disk once the device can migrate (they pause in memory today).
 - AMD passthrough works for supported cards; showing its picture in a Hyprland window needs a frame
   capture path macOS guests don't have.
 

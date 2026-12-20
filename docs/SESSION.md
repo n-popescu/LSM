@@ -297,6 +297,7 @@ display = "auto"          # auto | gtk | viewer: how the macOS screen reaches th
 background = "on-demand"  # on-demand | always | off
 audio = "auto"            # auto | pipewire | pa | alsa | off
 gpu_window = false        # GPU instances: also open reims-vgpu's own Vulkan window
+gpu_suspend = "pause"     # GPU/passthrough instances: pause (in RAM, instant) | shutdown (apps reopen at boot)
 
 [session]
 instance = "default"      # the VM the session uses
@@ -322,8 +323,9 @@ Keys use Hyprland's bind syntax (`MODS, key`). Changes apply the next time the a
 - **Graphics.** A normal instance has no GPU: macOS has no driver for NVIDIA cards or QEMU's standard
   virtual GPUs, so the CPU draws the desktop. Typing, browsing, office work and Xcode are fine; heavy
   animations, video editing and Metal apps are not. A **GPU instance** (`wsm create --gpu`, reims-vgpu)
-  gives macOS Metal on your real GPU through Vulkan. It needs Linux 7.2+ and macOS 26.4+, and can't be
-  suspended (switching away shuts macOS down instead of saving it). See
+  gives macOS Metal on your real GPU through Vulkan. It needs Linux 7.2+ and macOS 26.4+. It can't be
+  saved to disk, so suspending pauses it in memory instead: resuming is instant, but its RAM stays
+  in use until `wsm stop --shutdown`. See
   [HYPRLAND.md](HYPRLAND.md#paravirtual-gpu-metal-on-your-gpu-reims-vgpu). Linux apps and games are
   unaffected: they run natively on your GPU in both modes.
 - **Linux windows keep their own title bars**, and their menus stay inside them. The macOS menu bar

@@ -258,7 +258,8 @@ impl Manager {
         } else {
             self.ssh_ready.lock().unwrap().get(name).copied() == pid
         };
-        let state = if pid.is_some() { "running" } else if d.state().exists() { "suspended" } else { "stopped" };
+        let state = if pid.is_some() && d.paused().exists() { "paused" } else if pid.is_some() { "running" }
+            else if d.state().exists() { "suspended" } else { "stopped" };
         Ok(json!({
             "name": name, "state": state, "pid": pid, "ssh_ready": ssh_ready, "ssh_port": m.ssh_port,
             "gpu": m.gpu, "ram_mib": m.ram_mib, "vcpus": m.vcpus, "display": m.display,
@@ -316,6 +317,10 @@ impl Manager {
         self.touch(name);
         if let Some(pid) = provider::running_pid(&d) {
             trace!("start '{name}': already running (pid {pid})");
+            let unpaused = d.paused().exists();
+            if unpaused {
+                self.unpause(&m, &d, progress)?;
+            }
             if wait == "ssh" && self.ssh_ready.lock().unwrap().get(name) != Some(&pid) {
                 let key = d.keys().join("id_ed25519");
                 let target = Target { user: &m.user, port: m.ssh_port, key: &key };
@@ -334,8 +339,10 @@ impl Manager {
                 drop(t);
                 self.ssh_ready.lock().unwrap().insert(name.to_string(), pid);
             }
-            return Ok(json!({"already_running": true, "pid": pid, "mode": "running"}));
+            return Ok(json!({"already_running": !unpaused, "pid": pid, "mode": if unpaused { "unpaused" } else { "running" }}));
         }
+        // A marker left by a VM that died while paused (host reboot, kill).
+        let _ = std::fs::remove_file(d.paused());
         info!("start '{name}': wait={wait} cold={force_cold} ({} MiB, {} vCPUs, accel {}, gpu {}, passthrough {:?})",
             m.ram_mib, m.vcpus, m.accel, m.gpu, m.passthrough);
         let _gpu_guard = if m.gpu { Some(self.gpu_start.lock().unwrap()) } else { None };
@@ -520,9 +527,23 @@ impl Manager {
         self.pool.invalidate(name);
         let Some(pid) = provider::running_pid(&d) else { bail!("instance is not running") };
         info!("suspend '{name}': pid {pid}, {} MiB RAM", m.ram_mib);
+        if m.unsuspendable() && wsm_core::config::load().gpu_suspend != "shutdown" {
+            // The GPU device (reims-vgpu) and VFIO devices block migration: their state lives in the host's
+            // GPU and driver, outside QEMU's state stream. Freezing the vCPUs keeps all of it, in RAM.
+            if d.paused().exists() { return Ok(json!({"mode": "paused", "already": true, "bytes": 0})); }
+            progress("pausing in memory (this instance's GPU can't be saved to disk)");
+            let t = Instant::now();
+            let mut q = Qmp::connect(&d.qmp_sock(), Duration::from_secs(5)).context("QMP for the pause")?;
+            q.execute("stop", json!({})).context("pausing the VM")?;
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+            std::fs::write(d.paused(), now.to_string())?;
+            // SSH can't answer until it runs again: the next start waits for it afresh.
+            self.ssh_ready.lock().unwrap().remove(name);
+            info!("suspend '{name}': paused in memory in {} ms ({} MiB of RAM stay allocated)", t.elapsed().as_millis(), m.ram_mib);
+            return Ok(json!({"mode": "paused", "bytes": 0, "save_s": t.elapsed().as_secs_f64()}));
+        }
         if m.unsuspendable() {
-            // The apple-gfx device registers a migration blocker and its host-side Vulkan state is not in
-            // the VM state stream (P1, logs/r3-p1-*): a GPU instance can only be shut down and cold-booted.
+            // gpu_suspend = "shutdown": a clean shutdown; macOS reopens the apps at the next boot.
             drop(_g);
             progress(if m.gpu { "GPU instances cannot be suspended; shutting down cleanly" }
                 else { "passthrough devices cannot be suspended; shutting down cleanly" });
@@ -563,6 +584,23 @@ impl Manager {
         Ok(json!({"save_s": save_s, "bytes": bytes, "stats": stats, "quit_s": quit_s}))
     }
 
+    /// Resume a VM paused in memory: the vCPUs run again where they stopped; the guest clock is set
+    /// from the host once SSH answers (it fell behind by the pause).
+    fn unpause(&self, m: &Manifest, d: &InstanceDirs, progress: Progress) -> Result<()> {
+        let since = std::fs::read_to_string(d.paused()).ok().and_then(|s| s.trim().parse::<u64>().ok());
+        progress("resuming from pause");
+        let t = Instant::now();
+        let mut q = Qmp::connect(&d.qmp_sock(), Duration::from_secs(5)).context("QMP for the resume")?;
+        q.execute("cont", json!({})).context("resuming the VM")?;
+        let _ = std::fs::remove_file(d.paused());
+        let away = since.and_then(|s| SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok().map(|n| n.as_secs().saturating_sub(s)));
+        info!("start '{}': unpaused in {} ms after {} paused", m.name, t.elapsed().as_millis(),
+            away.map(|s| wsm_core::logging::human(Duration::from_secs(s))).unwrap_or_else(|| "?".into()));
+        self.pool.invalidate(&m.name);
+        sync_clock_when_ready(m, d);
+        Ok(())
+    }
+
     fn quit_qemu(&self, d: &InstanceDirs, pid: u32) {
         if let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(3)) { let _ = q.execute("quit", json!({})); }
         let t = Instant::now();
@@ -587,27 +625,52 @@ impl Manager {
         self.pool.invalidate(name);
         let Some(pid) = provider::running_pid(&d) else { self.drop_state(&d); return Ok(json!({"was_running": false})) };
         info!("shutdown '{name}': pid {pid}");
+        if d.paused().exists() {
+            // A paused guest can't see the power button.
+            if let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(3)) { let _ = q.execute("cont", json!({})); }
+            let _ = std::fs::remove_file(d.paused());
+        }
         progress("requesting guest shutdown");
         let key = d.keys().join("id_ed25519");
         let t = Target { user: &m.user, port: m.ssh_port, key: &key };
-        if let Err(e) = ssh::exec(&t, &["sudo".into(), "shutdown".into(), "-h".into(), "now".into()]) {
-            debug!("shutdown '{name}': SSH shutdown request failed ({e:#}); relying on the ACPI power button");
-        }
-        if let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(3)) { let _ = q.execute("system_powerdown", json!({})); }
         let start = Instant::now();
-        let mut clean = false;
-        while start.elapsed() < Duration::from_secs(60) {
-            // -no-shutdown keeps QEMU alive after the guest powers off.
-            if let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(2)) {
-                if q.status().map(|s| s == "shutdown").unwrap_or(false) { clean = true; break; }
-            } else if !provider::pid_alive(pid) { clean = true; break; }
-            std::thread::sleep(Duration::from_millis(500));
+        let powered_off = |secs: u64| {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(secs) {
+                match Qmp::connect(&d.qmp_sock(), Duration::from_secs(2)) {
+                    Ok(mut q) => if q.status().map(|s| s == "shutdown").unwrap_or(false) { return true; },
+                    Err(_) => if !provider::pid_alive(pid) { return true; },
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            false
+        };
+        // Full desktop: shut down the way the Apple menu does, through the login window, so macOS
+        // saves which apps and windows were open and reopens them at the next boot. Apps get to quit
+        // normally; one that blocks (an unsaved document) falls through to the forced shutdown below.
+        let mut via_gui = false;
+        if m.kind != "lite" {
+            let gui = "if sudo -n true 2>/dev/null && pgrep -u \"$(id -u)\" -x Dock >/dev/null; then sudo -n launchctl asuser \"$(id -u)\" sudo -n -u \"$(id -un)\" \
+                osascript -e 'tell application \"loginwindow\" to «event aevtrsdn»' && echo sent; fi";
+            via_gui = ssh::exec(&t, &[gui.into()]).is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("sent"));
+            if via_gui { debug!("shutdown '{name}': asked the login window to shut down (apps reopen at the next boot)"); }
         }
+        let mut clean = via_gui && powered_off(30);
+        if !clean {
+            if via_gui { info!("shutdown '{name}': the desktop did not finish shutting down within 30s; forcing it"); }
+            if let Err(e) = ssh::exec(&t, &["sudo".into(), "shutdown".into(), "-h".into(), "now".into()]) {
+                debug!("shutdown '{name}': SSH shutdown request failed ({e:#}); relying on the ACPI power button");
+            }
+            if let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(3)) { let _ = q.execute("system_powerdown", json!({})); }
+        }
+        // -no-shutdown keeps QEMU alive after the guest powers off.
+        if !clean { clean = powered_off(60); }
         if clean { info!("shutdown '{name}': guest powered off in {:.1}s", start.elapsed().as_secs_f64()); }
         else { warn!("shutdown '{name}': guest did not power off within 60s; stopping QEMU anyway (unclean)"); }
         self.quit_qemu(&d, pid);
         self.drop_state(&d);
         let _ = std::fs::remove_file(d.pid());
+        let _ = std::fs::remove_file(d.paused());
         Ok(json!({"was_running": true, "clean": clean, "s": start.elapsed().as_secs_f64()}))
     }
 
@@ -621,6 +684,7 @@ impl Manager {
             provider::kill(pid);
         }
         let _ = std::fs::remove_file(d.pid());
+        let _ = std::fs::remove_file(d.paused());
         // A kill leaves a disk the saved state no longer matches.
         self.drop_state(&d);
         Ok(json!({}))
@@ -688,7 +752,9 @@ impl Manager {
         if background == "always" { return; }
         for n in self.list() {
             let Ok((m, d)) = self.load(&n) else { continue };
-            if (m.idle_minutes == 0 && background != "off") || m.unsuspendable() || provider::running_pid(&d).is_none() { continue; }
+            // GPU/passthrough instances idle into a pause (cheap, instant back), never into a shutdown.
+            let pausable = !m.unsuspendable() || wsm_core::config::load().gpu_suspend != "shutdown";
+            if (m.idle_minutes == 0 && background != "off") || !pausable || d.paused().exists() || provider::running_pid(&d).is_none() { continue; }
             let limit = if background == "off" { Duration::from_secs(60) } else { Duration::from_secs(m.idle_minutes as u64 * 60) };
             let idle = {
                 let a = self.activity.lock().unwrap();
@@ -784,7 +850,8 @@ impl Manager {
             if gap.abs() >= 30.0 {
                 info!("host clock jumped {gap:+.0}s against the monotonic clock (host sleep or clock change); resyncing running guests");
                 for n in self.list() {
-                    if let Ok((m, d)) = self.load(&n) && provider::running_pid(&d).is_some() {
+                    // A paused guest gets its clock set when it is unpaused.
+                    if let Ok((m, d)) = self.load(&n) && provider::running_pid(&d).is_some() && !d.paused().exists() {
                         self.pool.invalidate(&n);
                         sync_clock_when_ready(&m, &d);
                     }

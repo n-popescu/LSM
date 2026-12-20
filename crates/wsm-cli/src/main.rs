@@ -855,7 +855,10 @@ fn remove_from_user_path(dir: &std::path::Path) {
 fn print_suspend(r: &serde_json::Value) {
     let s = r["save_s"].as_f64().unwrap_or(0.0);
     if r["mode"] == "shutdown" {
-        println!("shut down: {s:.1}s (GPU instances can't be suspended; next start cold-boots)");
+        println!("shut down: {s:.1}s (gpu_suspend = \"shutdown\"; macOS reopens your apps at the next start)");
+    } else if r["mode"] == "paused" {
+        println!("paused in memory{} (this GPU can't be saved to disk; `wsm start` resumes instantly, `wsm stop --shutdown` frees the RAM)",
+            if r["already"] == true { " already" } else { "" });
     } else {
         let st = &r["stats"];
         let f = |k: &str| st[k].as_f64().unwrap_or(0.0);
