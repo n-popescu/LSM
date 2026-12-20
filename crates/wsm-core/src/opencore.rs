@@ -350,6 +350,16 @@ pub fn repack(src: &Path, dst: &Path, mib: u64) -> Result<()> {
     Ok(())
 }
 
+/// Turns off OpenCore's log file (bit 0x10 of `Misc/Debug/Target`), keeping its other targets: the
+/// instance's OpenCore disk is read-only.
+pub fn no_file_log(cfg: &mut plist::Value) -> Result<()> {
+    let t = cfg.as_dictionary().and_then(|r| r.get("Misc")).and_then(|m| m.as_dictionary())
+        .and_then(|m| m.get("Debug")).and_then(|d| d.as_dictionary()).and_then(|d| d.get("Target"))
+        .and_then(|t| t.as_signed_integer()).unwrap_or(0);
+    if t & 0x10 != 0 { set_log_target(cfg, t & !0x10)?; }
+    Ok(())
+}
+
 /// `Misc/Debug/Target`: where OpenCore writes its log (0 = nowhere).
 pub fn set_log_target(cfg: &mut plist::Value, target: i64) -> Result<()> {
     let d = cfg

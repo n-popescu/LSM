@@ -278,18 +278,16 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     p("-accel"); p(&host_accel(&m.accel));
     // Invariant TSC gives macOS a stable, cheap clocksource (smoother timing), but QEMU refuses to
     // migrate a VM that has it: only for instances that can't be suspended anyway.
-    // Without the CPUID hypervisor bit: macOS that sees it (kern.hv_vmm_present) signs in to Apple
-    // Account through Apple's own virtual machine attestation (AppleVirtualPlatform), which QEMU
-    // cannot give, and sign-in fails with "verification failed" (akd: DeviceIdentity not
-    // available, AKAnisetteError -8008) whatever the serial.
-    let hide = if cfg!(target_os = "linux") { ",-hypervisor" } else { "" };
+    // The CPUID hypervisor bit stays: Apple Account sign-in fails on a VM (Tahoe asks for Apple's
+    // own virtual machine attestation, AppleVirtualPlatform), but hiding the bit makes XNU run
+    // XCPM power management on the virtual CPU, which panics (xcpm_enable_pstate_ctrs, page fault).
     if reims {
         // vmware-cpuid-freq hands macOS the TSC frequency directly (upstream's measured setup).
-        p("-cpu"); p(&format!("{CPU_MODEL}{hide},+invtsc,vmware-cpuid-freq=on"));
+        p("-cpu"); p(&format!("{CPU_MODEL},+invtsc,vmware-cpuid-freq=on"));
     } else if m.unsuspendable() && !cfg!(windows) {
-        p("-cpu"); p(&format!("{CPU_MODEL}{hide},+invtsc"));
+        p("-cpu"); p(&format!("{CPU_MODEL},+invtsc"));
     } else {
-        p("-cpu"); p(&format!("{CPU_MODEL}{hide}"));
+        p("-cpu"); p(CPU_MODEL);
     }
     p("-smp"); p(&format!("{n},sockets=1,cores={n},threads=1", n = m.vcpus));
     p("-m"); p(&format!("{}M", m.ram_mib));
@@ -310,8 +308,11 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     p("-smbios"); p(&format!("type=1,serial={},uuid={}", m.smbios_serial, m.smbios_uuid));
     p("-smbios"); p("type=2");
     p("-device"); p("ich9-ahci,id=sata,addr=0x2");
-    p("-drive"); p(&format!("id=opencore,if=none,format=raw,snapshot=on,file={}", m.oc_image.replace('\\', "/")));
-    p("-device"); p("ide-hd,bus=sata.2,drive=opencore,bootindex=1");
+    // Read-only, as the builder has it: macOS (an installer, an update, whatever ran before a
+    // panic) has emptied a writable OpenCore volume's EFI/ mid-run, and the restart inside the same
+    // QEMU then found "no bootable device". ide-hd refuses read-only drives; virtio-blk takes them.
+    p("-drive"); p(&format!("id=opencore,if=none,format=raw,readonly=on,file={}", m.oc_image.replace('\\', "/")));
+    p("-device"); p("virtio-blk-pci,drive=opencore,addr=0x6,bootindex=1");
     p("-drive"); p(&format!("id=disk,if=none,format=qcow2,discard=unmap,detect-zeroes=unmap,{QCOW2_TUNING},file={}", fwd(&d.disk())));
     p("-device"); p("ide-hd,bus=sata.3,drive=disk,rotation_rate=1");
     if d.config_disk().exists() {
@@ -649,7 +650,7 @@ mod tests {
         assert!(has("-vnc", "unix:C:/w/instances/default/vnc.sock"), "coherence and the viewer read the VNC socket");
         assert!(has("-L", "C:/rt/reims/share/qemu"), "reims-vgpu's QEMU uses its own firmware dir");
         assert!(a.iter().any(|x| x.ends_with(",+invtsc,vmware-cpuid-freq=on")));
-        if cfg!(target_os = "linux") { assert!(a.iter().any(|x| x.contains(",enforce,-hypervisor,")), "macOS must not see a hypervisor"); }
+        assert!(a.iter().any(|x| x.ends_with("drive=opencore,addr=0x6,bootindex=1") && x.starts_with("virtio-blk-pci")), "OpenCore read-only on virtio");
         assert!(a.iter().any(|x| x.contains("speed=16,width=32") && !x.contains("x-speed")));
         assert!(!a.iter().any(|x| x.contains("VGA")));
         assert_eq!(rt.for_instance(&m).qemu(), Path::new("C:/rt/reims/bin/qemu-system-x86_64"));
