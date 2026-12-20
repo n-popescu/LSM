@@ -106,16 +106,30 @@ Later the same day, after the owner ran the root steps (`ignore_msrs`, packages,
   142-74223; verified against Apple's chunklist `InstallAssistant.pkg.integrityDataV1`, 1754
   SHA-256 chunks; the catalog's `Digest` is *not* a SHA-1 of the whole file) from
   swcdn.apple.com in `~/.cache/wsm-downloads/tahoe-26.7.4-25G429/`. 26.4+ for the GPU; 27.x drops
-  Intel. The builder has never run on it.
+  Intel.
+- Installer disk built on Linux: `sudo packaging/linux/installer-from-pkg.sh <pkg> <img>` (APM, one
+  HFS+ volume; ~15 min). What it had to learn about 26.7.4:
+  - `SharedSupport.dmg` must be the **whole .pkg** (the postinstall hard-links the package there).
+    The installer opens it as a "pkgdmg" and checks the package's trailing `koly`; the bare dmg
+    fails with "pkgdmg is missing a footer" / "the installer is damaged".
+  - BaseSystem exists only as `AssetData/payloadv2/basesystem_patches/x86_64BaseSystem.dmg` in the
+    update zip: BXDIFF50 against an empty source, i.e. the image pbzx-compressed. `bxdiff.py`
+    rebuilds it and checks the header SHA-1 and `Restore/BaseSystem.chunklist`. The result is a
+    plain UDIF that Arch's `qemu-img` converts (no LZFSE problem).
+- Base build on 26.7.4, what changed in the builder:
+  - Stage 1: the seed disk's controller is probed after the single-user shell is up; the search
+    retries for a minute.
+  - Stage 2: during the autoinstall phase the installer **emptied `EFI/` on the OpenCore volume**
+    (MBR type 06 FAT16, mounted as an ordinary volume), so the next restart found nothing to
+    boot. The builder now attaches OpenCore read-only on virtio-blk (ide-hd refuses read-only
+    drives) with OpenCore's file log off, and the waits stop at once on "BdsDxe: No bootable
+    option" or a kernel panic.
+  - The serial progress markers do appear on 26.7.4.
 
 Open:
-- `wsm base build` takes an installer *ISO* (APM disk, one HFS+ volume with `Install macOS
-  Tahoe.app` and `BaseSystem/BaseSystem.dmg`, what `createinstallmedia` writes), not the pkg.
-  Turning the pkg into that on Linux is not solved yet.
-- `qemu-img` on Arch reads bzip2 .dmg only with `qemu-block-dmg` (doctor checks it now), and has no
-  LZFSE at all: check how BaseSystem.dmg is compressed before relying on stage 0.
-- The build's progress markers reach the host through the kernel's serial output (OpenCore's
-  "early serial output" patch, measured on 26.3): check they still appear with 26.7.4.
+- The runtime VM (`provider.rs`) still attaches OpenCore writable on SATA (`snapshot=on`, so each
+  QEMU start is clean). A macOS update that restarts inside the same QEMU run may hit the same
+  emptied `EFI/`: give it the builder's read-only virtio disk once an instance runs.
 
 ## 2. Bring-up checklist (never run on real hardware)
 

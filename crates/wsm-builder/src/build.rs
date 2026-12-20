@@ -201,7 +201,8 @@ impl Vm {
         opencore::make_image(&tmpl, &oc, VCPUS, &id, |cfg| {
             opencore::no_picker(cfg)?;
             if single_user { opencore::add_boot_args(cfg, "-s")?; }
-            Ok(())
+            // The disk is read-only here: keep the serial and screen log, drop the file (0x40).
+            opencore::set_log_target(cfg, 0x0B)
         })?;
         // Fresh NVRAM per run, so the boot default is the first disk unless the installer blesses one.
         let vars = run.join("OVMF_VARS.fd");
@@ -219,8 +220,11 @@ impl Vm {
         p("-drive"); p(&format!("if=pflash,format=raw,readonly=on,file={}", fwd(&rt.ovmf_code())));
         p("-drive"); p(&format!("if=pflash,format=raw,file={}", fwd(&vars)));
         p("-device"); p("ich9-ahci,id=sata,addr=0x2");
-        p("-drive"); p(&format!("id=oc,if=none,format=raw,snapshot=on,file={}", fwd(&oc)));
-        p("-device"); p("ide-hd,bus=sata.0,drive=oc,bootindex=1");
+        // Read-only, and not on SATA (ide-hd refuses read-only drives): Tahoe 26.7's installer emptied
+        // EFI/ on the FAT volume it booted from during its autoinstall phase, so its next restart
+        // found nothing to load. snapshot=on alone doesn't help: the overlay lives as long as QEMU.
+        p("-drive"); p(&format!("id=oc,if=none,format=raw,readonly=on,file={}", fwd(&oc)));
+        p("-device"); p("virtio-blk-pci,drive=oc,bootindex=1");
         for (i, d) in disks.iter().enumerate() {
             p("-drive");
             p(&format!("id=d{i},if=none,format={},{}file={}", d.format,
@@ -346,9 +350,10 @@ impl Console {
                 for l in text.lines().filter(|l| l.contains("Kernel boot args:")) {
                     if l.contains(bad) { seen_bad = true; } else if seen_bad && is_installed_boot(l) { return Ok(()); }
                 }
-                if let Some(i) = text.find("userspace panic") {
+                if let Some(i) = text.find("userspace panic").or_else(|| text.find("panic(cpu")) {
                     bail!("guest panicked during the install: {}", text[i..].lines().next().unwrap_or(""));
                 }
+                no_boot_device(&text)?;
             }
             if t.elapsed() > limit {
                 bail!("no boot without `{bad}` within {limit:?} (saw an {bad} boot: {seen_bad})");
@@ -463,6 +468,16 @@ fn stage2_install(rt: &Runtime, w: &Work, iso: &Path, progress: Progress) -> Res
     Ok(())
 }
 
+/// The firmware gave up: a restart found nothing to boot. Without this the waits sit out their
+/// whole timeout at the firmware's prompt.
+fn no_boot_device(serial: &str) -> Result<()> {
+    if !serial.contains("BdsDxe: No bootable option") { return Ok(()); }
+    if let Some(l) = serial.lines().find(|l| l.contains("BdsDxe: failed to load")) {
+        bail!("the VM restarted and the firmware found nothing to boot: {}", l.trim_start_matches(|c: char| c != 'B'));
+    }
+    Ok(())
+}
+
 /// The final ramrod restore boot drops `autoinstall` but still boots an installer ramdisk.
 fn is_installed_boot(line: &str) -> bool {
     line.contains("Kernel boot args:") && !["autoinstall", "-restore", "-rootdmg-ramdisk", "-bsdmgroot", "auth-root-dmg=", "lca-boot-mode="]
@@ -484,6 +499,7 @@ fn stage2_resume(rt: &Runtime, w: &Work, progress: Progress) -> Result<()> {
             let text = String::from_utf8_lossy(&b);
             if text.lines().any(is_installed_boot) { break; }
             anyhow::ensure!(!text.contains("panic(cpu"), "guest panicked; see install-resume/serial.log");
+            no_boot_device(&text)?;
         }
         anyhow::ensure!(start.elapsed() < Duration::from_secs(90 * 60), "resumed installer never reached the installed OS");
         std::thread::sleep(Duration::from_millis(500));
@@ -734,6 +750,14 @@ mod tests {
         }
         assert!(is_installed_boot("Kernel boot args: '-v keepsyms=1 serial=3 debug=0x108 '"));
         assert!(!is_installed_boot("loginwindow started inside Recovery"));
+    }
+
+    #[test]
+    fn no_boot_device_is_reported() {
+        assert!(super::no_boot_device("BdsDxe: loading Boot0002\nBdsDxe: starting Boot0002").is_ok());
+        let e = super::no_boot_device("\x1b[2JBdsDxe: failed to load Boot0002 \"UEFI QEMU HARDDISK\": Not Found\nBdsDxe: No bootable option or device was found.")
+            .unwrap_err().to_string();
+        assert!(e.contains("found nothing to boot: BdsDxe: failed to load Boot0002"), "{e}");
     }
 
     #[test]
