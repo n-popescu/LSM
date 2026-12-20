@@ -67,16 +67,26 @@ pub fn session_env() -> Vec<(String, String)> {
     }
 }
 
-fn hyprctl(args: &[&str]) -> Option<String> {
+fn hyprctl(args: &[&str]) -> Option<String> { hyprctl_as(args, false) }
+
+/// `quiet`: log only the request name, not its arguments or hyprctl's answer (which quotes them).
+fn hyprctl_as(args: &[&str], quiet: bool) -> Option<String> {
     let mut c = Command::new("hyprctl");
     if let Some(i) = instance().filter(|i| i.discovered) { c.args(["--instance", &i.signature]); }
     let t = std::time::Instant::now();
     let o = match c.args(args).output() {
         Ok(o) => o,
-        Err(e) => { log::debug!("hyprctl {args:?}: {e}"); return None; }
+        Err(e) => { log::debug!("hyprctl {}: {e}", args.first().unwrap_or(&"")); return None; }
     };
     if t.elapsed() > Duration::from_millis(500) { log::warn!("slow: hyprctl {} took {} ms", args.first().unwrap_or(&""), t.elapsed().as_millis()); }
-    if !o.status.success() { log::debug!("hyprctl {args:?} exited {:?}: {}", o.status.code(), String::from_utf8_lossy(&o.stderr).trim()); }
+    if !o.status.success() {
+        if quiet { log::debug!("hyprctl {} exited {:?}", args.first().unwrap_or(&""), o.status.code()); }
+        else {
+            // A Lua error comes on stdout.
+            let msg = format!("{} {}", String::from_utf8_lossy(&o.stderr).trim(), String::from_utf8_lossy(&o.stdout).trim());
+            log::debug!("hyprctl {args:?} exited {:?}: {}", o.status.code(), msg.trim().chars().take(500).collect::<String>());
+        }
+    }
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
@@ -97,12 +107,18 @@ pub fn dialect() -> Dialect {
     static CACHE: std::sync::Mutex<Option<(String, Dialect)>> = std::sync::Mutex::new(None);
     let sig = instance().map(|i| i.signature).unwrap_or_default();
     if let Some((s, d)) = CACHE.lock().unwrap().as_ref() && *s == sig { return *d; }
-    let d = match hyprctl(&["eval", "return 1"]) {
-        Some(o) if o.trim() == "ok" => Dialect::Lua,
-        _ => Dialect::Legacy,
+    // Only a definite answer is kept: a hyprctl that timed out or failed to start is asked again
+    // next time, so one hiccup doesn't pin a long-running agent to the wrong syntax.
+    let mut c = Command::new("hyprctl");
+    if let Some(i) = instance().filter(|i| i.discovered) { c.args(["--instance", &i.signature]); }
+    let out = c.args(["eval", "return 1"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let (d, sure) = match out.as_deref() {
+        Some("ok") => (Dialect::Lua, true),
+        Some(o) if o.contains("unknown request") => (Dialect::Legacy, true),
+        _ => (Dialect::Legacy, false),
     };
-    log::debug!("hyprctl: {d:?} config");
-    *CACHE.lock().unwrap() = Some((sig, d));
+    log::debug!("hyprctl: {d:?} config{}", if sure { "" } else { " (unsure, will ask again)" });
+    if sure { *CACHE.lock().unwrap() = Some((sig, d)); }
     d
 }
 
@@ -117,7 +133,7 @@ pub fn lua_str(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => o.push_str(&format!("\\{}", c as u32)),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => o.push_str(&format!("\\{:03}", c as u32)),
             c => o.push(c),
         }
     }
@@ -187,7 +203,7 @@ pub fn lua_dispatch(cmd: &str) -> Option<String> {
 pub fn lua_batch(cmds: &[String]) -> Option<String> {
     let mut o = String::from("local errs = {}\n");
     for c in cmds {
-        let Some(d) = lua_dispatch(c) else { log::warn!("hyprctl: no Lua form for dispatcher '{c}'"); return None };
+        let Some(d) = lua_dispatch(c) else { log::warn!("hyprctl: no Lua form for dispatcher '{}'", c.split_whitespace().next().unwrap_or("")); return None };
         o.push_str(&format!("do local ok, e = pcall(function() return hl.dispatch({d}) end) if not ok then errs[#errs + 1] = tostring(e) end end\n"));
     }
     o.push_str("if #errs > 0 then error(table.concat(errs, \"; \")) end");
@@ -284,14 +300,27 @@ pub fn wait_window(pid: u32, limit: Duration) -> Option<Window> {
 }
 
 /// Run dispatchers in one hyprctl call (one IPC round trip, applied atomically from our side).
+/// True when hyprctl accepted them; like `--batch`, a dispatcher that found no window still counts.
 pub fn batch(cmds: &[String]) -> bool {
-    if cmds.is_empty() { return true; }
-    let ok = match dialect() {
-        Dialect::Lua => lua_batch(cmds).and_then(|chunk| hyprctl(&["eval", &chunk])).is_some(),
-        Dialect::Legacy => hyprctl(&["--batch", &cmds.iter().map(|c| format!("dispatch {c}")).collect::<Vec<_>>().join(" ; ")]).is_some(),
-    };
+    let ok = run_batch(cmds, false);
     if ok { log::debug!("hyprctl: {}", cmds.join(" ; ")); } else { log::warn!("hyprctl failed: {}", cmds.join(" ; ")); }
     ok
+}
+
+/// [`batch`] without logging the commands: for keystrokes sent to a window (`sendshortcut`), which
+/// may be a password and must not end up in the logs or in `wsm report`.
+pub fn batch_quiet(cmds: &[String]) -> bool {
+    let ok = run_batch(cmds, true);
+    if !ok { log::warn!("hyprctl failed: {} quiet dispatcher(s)", cmds.len()); }
+    ok
+}
+
+fn run_batch(cmds: &[String], quiet: bool) -> bool {
+    if cmds.is_empty() { return true; }
+    match dialect() {
+        Dialect::Lua => lua_batch(cmds).and_then(|chunk| hyprctl_as(&["eval", &chunk], quiet)).is_some(),
+        Dialect::Legacy => hyprctl_as(&["--batch", &cmds.iter().map(|c| format!("dispatch {c}")).collect::<Vec<_>>().join(" ; ")], quiet).is_some(),
+    }
 }
 
 /// Park the window on the hidden special workspace without switching the user's view.
@@ -454,7 +483,7 @@ mod tests {
     #[test]
     fn lua_strings() {
         assert_eq!(lua_str(r#"a"b\c"#), r#""a\"b\\c""#);
-        assert_eq!(lua_str("x\ny\u{1}"), "\"x\\ny\\1\"");
+        assert_eq!(lua_str("x\ny\u{1}2"), "\"x\\ny\\0012\"");
     }
 
     #[test]

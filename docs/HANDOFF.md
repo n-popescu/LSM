@@ -80,9 +80,13 @@ Done, without root:
 - `~/.local/share/wsm/instances` created with `chattr +C` (btrfs, no copy-on-write).
 - `~/.config/wsm/config.toml`: `monitor = "DP-1"` (new setting: without it the guest was sized for
   whichever monitor had focus, often the 1080p one).
-- Hyprland layer ported to the Lua dialect and checked live on 0.57.2: every dispatcher wsm uses,
-  runtime binds and submaps (no duplicates when the agent restarts), socket2 events unchanged
-  (`openwindow`, `movewindowv2`, `closewindow`, `configreloaded`).
+- Hyprland layer ported to the Lua dialect and checked live on 0.57.2, on a throwaway window: every
+  dispatcher wsm uses, runtime binds and submaps (no duplicates when the agent restarts;
+  `hl.dsp.submap("reset")` returns to the default submap), socket2 events in the old format
+  (`openwindow`, `movewindowv2`, `closewindow`, `configreloaded`). A config reload clears runtime
+  binds and Lua globals alike, so the agent sets its binds again on `configreloaded`. Like `--batch`,
+  `hypr::batch` reports success even when a dispatcher found no window. Keystrokes for
+  `linux-window` go through `batch_quiet`, which keeps them out of the logs.
 - doctor: an audio check that tells "no sound server" apart from "QEMU lacks the audio module".
 
 Still open, needs the owner (root, or files that aren't on the machine):

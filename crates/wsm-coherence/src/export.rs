@@ -216,7 +216,7 @@ fn send_key(addr: &str, body: &str) {
     // Hyprland maps the keysym to its physical key, so a shifted character ("exclam", "A") needs SHIFT
     // held exactly when the browser saw Shift.
     if shift || v["shift"].as_bool() == Some(true) { mods.push("SHIFT"); }
-    wsm_core::hypr::batch(&[format!("sendshortcut {},{},address:{addr}", mods.join(" "), sym)]);
+    wsm_core::hypr::batch_quiet(&[format!("sendshortcut {},{},address:{addr}", mods.join(" "), sym)]);
 }
 
 fn handle(mut s: TcpStream, token: &str, title: &str, addr: &str, shared: Shared) -> Result<()> {
