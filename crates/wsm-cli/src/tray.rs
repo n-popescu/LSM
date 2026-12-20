@@ -184,8 +184,11 @@ fn tag(b: &[u8]) -> String {
 }
 
 /// Icons by item id: (what they were made from, PNG, tag). Rebuilt only when the source changes.
-fn icon_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, Vec<u8>, String)>> {
-    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (String, Vec<u8>, String)>>> = std::sync::OnceLock::new();
+type IconCache = std::sync::Mutex<std::collections::HashMap<String, (String, Vec<u8>, String)>>;
+type MakePng = Box<dyn Fn() -> Option<Vec<u8>>>;
+
+fn icon_cache() -> &'static IconCache {
+    static C: std::sync::OnceLock<IconCache> = std::sync::OnceLock::new();
     C.get_or_init(Default::default)
 }
 
@@ -193,7 +196,7 @@ fn icon_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (
 fn icon_tag(id: &str, svc: &str, path: &str) -> String {
     let p = |k: &str| prop(svc, path, "org.kde.StatusNotifierItem", k);
     let name = p("IconName").and_then(|v| v.as_str().map(str::to_string)).filter(|n| !n.is_empty());
-    let (source, make): (String, Box<dyn Fn() -> Option<Vec<u8>>>) = match name {
+    let (source, make): (String, MakePng) = match name {
         Some(n) => {
             let tp = p("IconThemePath").and_then(|v| v.as_str().map(str::to_string));
             (format!("name:{n}:{}", tp.clone().unwrap_or_default()), Box::new(move || find_tray_icon(&n, tp.as_deref()).and_then(|f| file_png(&f))))
@@ -376,10 +379,9 @@ mod tests {
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(png.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]), "IEND CRC");
         // Python's zlib and a PNG reader agree, when there is one.
-        if let Ok(o) = Command::new("python3").args(["-c", "import sys,zlib,struct;d=sys.stdin.buffer.read();i=d.index(b'IDAT');n=struct.unpack('>I',d[i-4:i])[0];r=zlib.decompress(d[i+4:i+4+n]);print(r.hex())"])
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().and_then(|mut c| { use std::io::Write; c.stdin.take().unwrap().write_all(&png)?; c.wait_with_output() }) {
-            if o.status.success() { assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "00ff0000ff0000ff80"); }
-        }
+        let py = Command::new("python3").args(["-c", "import sys,zlib,struct;d=sys.stdin.buffer.read();i=d.index(b'IDAT');n=struct.unpack('>I',d[i-4:i])[0];r=zlib.decompress(d[i+4:i+4+n]);print(r.hex())"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().and_then(|mut c| { use std::io::Write; c.stdin.take().unwrap().write_all(&png)?; c.wait_with_output() });
+        if let Ok(o) = py && o.status.success() { assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "00ff0000ff0000ff80"); }
         assert_eq!(tag(b"a").len(), 16);
         let s = bridge_script("http://10.0.2.2:5/t/");
         assert!(Command::new("sh").args(["-n", "-c", &s]).status().unwrap().success(), "{s}");
