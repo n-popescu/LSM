@@ -45,6 +45,9 @@ pub(crate) struct StateMeta {
     pub(crate) gpu: bool,
     pub(crate) saved_unix: u64,
     pub(crate) bytes: u64,
+    /// `provider::hw_signature` when saved ("" for states from before it existed).
+    #[serde(default)]
+    pub(crate) hw: String,
 }
 
 pub(crate) fn mtime_ns(p: &std::path::Path) -> u128 {
@@ -250,6 +253,7 @@ impl Manager {
             ("RAM", meta.ram_mib == m.ram_mib),
             ("vCPUs", meta.vcpus == m.vcpus),
             ("GPU", meta.gpu == m.gpu),
+            ("virtual hardware (wsm update or audio setting)", meta.hw == provider::hw_signature(&self.rt)),
         ];
         let stale: Vec<&str> = checks.iter().filter(|c| !c.1).map(|c| c.0).collect();
         if !stale.is_empty() { debug!("'{}': saved state is stale: {} changed since it was saved", m.name, stale.join(", ")); }
@@ -357,6 +361,7 @@ impl Manager {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 q.execute("cont", json!({}))?;
+                if provider::audio_backend(&self.rt).is_some() { provider::plug_audio(&mut q); }
                 Ok(())
             })();
             if let Err(e) = res {
@@ -506,6 +511,7 @@ impl Manager {
             disk_len: std::fs::metadata(d.disk())?.len(), disk_mtime_ns: mtime_ns(&d.disk()),
             ram_mib: m.ram_mib, vcpus: m.vcpus, gpu: m.gpu,
             saved_unix: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs(), bytes,
+            hw: provider::hw_signature(&self.rt),
         };
         std::fs::write(d.state_meta(), serde_json::to_string(&meta)?)?;
         info!("suspend '{name}': saved {} MB in {save_s:.2}s ({:.0} MB/s), QEMU quit in {quit_s:.2}s",

@@ -4,6 +4,7 @@
 //! ```toml
 //! display = "auto"          # auto | gtk | viewer (Linux: how the macOS screen reaches the host)
 //! background = "on-demand"  # on-demand | always | off
+//! audio = "auto"            # auto | off | pipewire | pa | alsa (macOS sound through the host)
 //!
 //! [session]
 //! instance = "default"
@@ -23,6 +24,7 @@ use std::path::PathBuf;
 pub struct Config {
     pub display: String,
     pub background: String,
+    pub audio: String,
     pub session: Session,
 }
 
@@ -40,7 +42,7 @@ pub struct Session {
 }
 
 impl Default for Config {
-    fn default() -> Self { Config { display: "auto".into(), background: "on-demand".into(), session: Session::default() } }
+    fn default() -> Self { Config { display: "auto".into(), background: "on-demand".into(), audio: "auto".into(), session: Session::default() } }
 }
 
 impl Default for Session {

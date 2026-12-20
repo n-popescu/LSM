@@ -163,6 +163,72 @@ pub const CPU_MODEL: &str = "Haswell-noTSX,stepping=3,vendor=GenuineIntel,+ssse3
 /// The memory is allocated lazily, and cache-clean-interval returns idle entries after 10 minutes.
 pub const QCOW2_TUNING: &str = "l2-cache-size=16M,cache-clean-interval=600";
 
+/// Host audio backend for the guest's USB sound card: `audio` in config.toml (`auto`, `off`, or a
+/// QEMU audiodev driver such as `pipewire`, `pa`, `alsa`). `auto` takes the first of PipeWire,
+/// PulseAudio (pipewire-pulse), ALSA that this QEMU was built with. Not on Windows hosts.
+pub fn audio_backend(rt: &Runtime) -> Option<String> {
+    if cfg!(windows) { return None; }
+    let want = std::env::var("WSM_AUDIO").ok().unwrap_or_else(|| crate::config::load().audio);
+    static DRIVERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let drivers = DRIVERS.get_or_init(|| {
+        let o = Command::new(rt.qemu()).args(["-audiodev", "help"]).output();
+        o.map(|o| String::from_utf8_lossy(&o.stdout).lines().skip(1).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
+    });
+    match want.as_str() {
+        "off" | "none" => None,
+        // Only a backend whose server is there: QEMU refuses to start when its audiodev can't connect.
+        "auto" | "" => {
+            let rt_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+            let up = |d: &str| match d {
+                "pipewire" => rt_dir.as_ref().is_some_and(|r| r.join("pipewire-0").exists()),
+                "pa" => rt_dir.as_ref().is_some_and(|r| r.join("pulse").join("native").exists()),
+                "alsa" => Path::new("/dev/snd").exists(),
+                _ => false,
+            };
+            ["pipewire", "pa", "alsa"].into_iter().find(|d| drivers.iter().any(|x| x == d) && up(d)).map(str::to_string)
+        }
+        d => Some(d.to_string()),
+    }
+}
+
+const AUDIO_DEVICE: &str = "usb-audio,id=audio,bus=xhci.0,audiodev=snd0";
+
+/// Unplug the sound card (before a save). True if there was one.
+pub fn unplug_audio(q: &mut crate::qmp::Qmp) -> bool {
+    if q.execute("device_del", serde_json::json!({"id": "audio"})).is_err() { return false; }
+    // USB unplug needs no guest cooperation; wait for QEMU to finish it.
+    let t = std::time::Instant::now();
+    while t.elapsed() < std::time::Duration::from_secs(3) {
+        let gone = q.execute("qom-list", serde_json::json!({"path": "/machine/peripheral"}))
+            .map(|v| !v.as_array().is_some_and(|a| a.iter().any(|p| p["name"] == "audio"))).unwrap_or(true);
+        if gone { log::debug!("sound card unplugged for the save in {} ms", t.elapsed().as_millis()); return true; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    log::warn!("the sound card was still attached 3 s after unplugging it");
+    true
+}
+
+/// Plug the sound card in (after a resume, or after a failed save). No-op without audio.
+pub fn plug_audio(q: &mut crate::qmp::Qmp) {
+    let mut args = serde_json::Map::new();
+    for kv in AUDIO_DEVICE.split(',') {
+        match kv.split_once('=') {
+            Some((k, v)) => { args.insert(k.into(), v.into()); }
+            None => { args.insert("driver".into(), kv.into()); }
+        }
+    }
+    match q.execute("device_add", serde_json::Value::Object(args)) {
+        Ok(_) => log::debug!("sound card plugged in"),
+        Err(e) => if !format!("{e:#}").contains("snd0") { log::warn!("plugging the sound card back in: {e:#}"); },
+    }
+}
+
+/// What the guest's virtual hardware looks like beyond the manifest: a saved state only resumes into
+/// the same hardware, so a change (audio turned on, a new device) means a cold boot.
+pub fn hw_signature(rt: &Runtime) -> String {
+    format!("r2;audio={}", if audio_backend(rt).is_some() { "usb" } else { "none" })
+}
+
 /// The AppleSMC device macOS requires (QEMU's documented OSK string).
 pub const APPLESMC: &str = "isa-applesmc,osk=ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
 
@@ -232,6 +298,14 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     p("-device"); p("qemu-xhci,id=xhci,addr=0x5,p2=8,p3=6,conditional-intr-mapping=on");
     p("-device"); p("usb-kbd,id=kbd,bus=xhci.0");
     p("-device"); p("usb-tablet,id=tablet,bus=xhci.0");
+    // Sound: a USB Audio Class device, which macOS drives without any extra kext, played through the
+    // host's PipeWire/PulseAudio/ALSA.
+    // It cannot be migrated: suspend unplugs it, so a resumed VM starts without it and gets it
+    // plugged back once running (`plug_audio`); macOS sees the sound card reconnect.
+    if let Some(drv) = audio_backend(rt) {
+        p("-audiodev"); p(&format!("{drv},id=snd0"));
+        if !incoming { p("-device"); p(AUDIO_DEVICE); }
+    }
     // VFIO: one PCIe root port per host slot, the slot's functions kept together (a GPU and its HDMI
     // audio must stay one multifunction device for the driver to bind).
     let mut slots: Vec<(&str, Vec<&str>)> = Vec::new();

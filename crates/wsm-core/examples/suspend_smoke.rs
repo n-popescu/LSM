@@ -78,6 +78,12 @@ fn main() -> Result<()> {
     let mut q = wait_status(&d, &["paused", "running"], Duration::from_secs(30)).context("restore")?;
     drop(stream);
     q.execute("cont", json!({}))?;
+    if provider::audio_backend(&rt).is_some() {
+        provider::plug_audio(&mut q);
+        let devs = q.execute("qom-list", json!({"path": "/machine/peripheral"}))?;
+        anyhow::ensure!(devs.as_array().is_some_and(|a| a.iter().any(|d| d["name"] == "audio")), "sound card missing after resume");
+        println!("sound card plugged back in");
+    }
     println!("resume: running after {:.2}s ({})", t.elapsed().as_secs_f64(), q.status()?);
     let _ = q.execute("quit", json!({}));
     std::thread::sleep(Duration::from_millis(300));

@@ -93,12 +93,17 @@ pub fn save(qmp_sock: &Path, mig_sock: &Path, file: &Path) -> Result<SaveStats> 
     };
     log::debug!("save: stopping vCPUs, streaming state to {}", file.display());
     q.execute("stop", json!({}))?;
+    // QEMU cannot migrate its USB sound card: unplug it for the save (it is plugged back on resume,
+    // or right away if the save fails).
+    let had_audio = crate::provider::unplug_audio(&mut q);
+    let replug = |q: &mut Qmp| if had_audio { crate::provider::plug_audio(q) };
     // This QEMU's WHPX backend has no dirty-page tracking, so every sync reports all RAM dirty and
     // precopy never converges. The VM is stopped, so one full pass is the whole state: allow the
     // "downtime" to cover it and QEMU completes after the first pass.
     q.execute("migrate-set-parameters", json!({"downtime-limit": 600_000}))?;
     if let Err(e) = q.execute("migrate", json!({"uri": format!("unix:{}", mig_sock.display().to_string().replace('\\', "/"))})) {
         release(&done);
+        replug(&mut q);
         return Err(e);
     }
     let t0 = Instant::now();
@@ -110,6 +115,7 @@ pub fn save(qmp_sock: &Path, mig_sock: &Path, file: &Path) -> Result<SaveStats> 
             "failed" | "cancelled" => {
                 log::error!("save: migration {}: {}", st["status"], st["error-desc"]);
                 release(&done);
+                replug(&mut q);
                 bail!("migration {}: {}", st["status"], st["error-desc"])
             }
             _ => {}
@@ -123,6 +129,7 @@ pub fn save(qmp_sock: &Path, mig_sock: &Path, file: &Path) -> Result<SaveStats> 
             log::error!("save: migration did not finish within 120 s; cancelling");
             let _ = q.execute("migrate_cancel", json!({}));
             release(&done);
+            replug(&mut q);
             bail!("migration timeout");
         }
         std::thread::sleep(Duration::from_millis(20));
