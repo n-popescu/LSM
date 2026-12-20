@@ -281,7 +281,7 @@ enum Cmd {
 #[derive(Subcommand)]
 enum SessionCmd {
     /// Run the session agent in this Hyprland session (normally started by `wsm mode`, or
-    /// `exec-once = wsm session agent` in hyprland.conf)
+    /// `exec-once = wsm session agent` in hyprland.conf, or `hl.on("hyprland.start", ...)` in hyprland.lua)
     Agent {
         #[arg(long, value_parser = ["linux", "macos"])]
         mode: Option<String>,

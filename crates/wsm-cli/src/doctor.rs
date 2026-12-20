@@ -290,6 +290,8 @@ fn host_checks(r: &mut Report, home: &Path, rt: &Runtime, fix: bool) {
     match (cfg.audio.as_str(), wsm_core::provider::audio_backend(rt)) {
         ("off", _) => r.info("sound", "off (audio = \"off\")"),
         (_, Some(b)) => r.ok("sound", format!("macOS plays through {b} (USB audio device)")),
+        (_, None) if wsm_core::provider::audio_server_up() => r.warn("sound", "QEMU has no audio driver for the running sound server: macOS will be silent",
+            "sudo pacman -S qemu-audio-pipewire   # or qemu-audio-pa / qemu-audio-alsa"),
         (_, None) => r.warn("sound", "no sound server QEMU can use: macOS will be silent",
             "start PipeWire (systemctl --user start pipewire pipewire-pulse) or set audio in config.toml"),
     }
@@ -297,7 +299,7 @@ fn host_checks(r: &mut Report, home: &Path, rt: &Runtime, fix: bool) {
         let ws = wsm_core::hypr::instance().map(|i| std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_default().join(format!("wsm-session-{}.sock", i.signature)));
         let agent = ws.as_ref().is_some_and(|p| std::os::unix::net::UnixStream::connect(p).is_ok());
         if agent { r.ok("session agent", format!("running (toggle: {})", cfg.session.toggle_key)); }
-        else { r.info("session agent", format!("not running: `wsm mode macos` (or `exec-once = wsm session agent` in hyprland.conf); toggle key {}", cfg.session.toggle_key)); }
+        else { r.info("session agent", format!("not running: `wsm mode macos` (or start `wsm session agent` at login: hyprland.conf `exec-once`, or hyprland.lua `hl.on(\"hyprland.start\", ...)`); toggle key {}", cfg.session.toggle_key)); }
     }
     let sessions = ["/usr/share/wayland-sessions/wsm-macos.desktop", "/usr/local/share/wayland-sessions/wsm-macos.desktop"];
     if sessions.iter().any(|p| Path::new(p).exists()) { r.ok("login session", "\"macOS (wsm)\" is offered by the login manager"); }

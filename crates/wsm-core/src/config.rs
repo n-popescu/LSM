@@ -7,6 +7,7 @@
 //! audio = "auto"            # auto | off | pipewire | pa | alsa (macOS sound through the host)
 //! gpu_window = false        # GPU instances (Linux): also open reims-vgpu's own Vulkan window
 //! gpu_suspend = "pause"     # pause | shutdown: what suspending a GPU/passthrough instance does
+//! monitor = ""              # Hyprland output the macOS desktop is sized for (e.g. "DP-1"); empty: the focused one
 //!
 //! [session]
 //! instance = "default"
@@ -39,6 +40,9 @@ pub struct Config {
     /// "pause": suspending freezes the VM in RAM (instant resume, RAM stays used); "shutdown":
     /// macOS shuts down (apps reopen at the next boot).
     pub gpu_suspend: String,
+    /// Hyprland output (`hyprctl monitors`) whose size and refresh rate the guest desktop follows.
+    /// Empty: whichever monitor has focus when the instance is created or started.
+    pub monitor: String,
     pub session: Session,
 }
 
@@ -61,7 +65,7 @@ pub struct Session {
 }
 
 impl Default for Config {
-    fn default() -> Self { Config { display: "auto".into(), background: "on-demand".into(), audio: "auto".into(), gpu_window: false, gpu_suspend: "pause".into(), session: Session::default() } }
+    fn default() -> Self { Config { display: "auto".into(), background: "on-demand".into(), audio: "auto".into(), gpu_window: false, gpu_suspend: "pause".into(), monitor: String::new(), session: Session::default() } }
 }
 
 impl Default for Session {

@@ -194,19 +194,24 @@ pub fn audio_backend(rt: &Runtime) -> Option<String> {
     match want.as_str() {
         "off" | "none" => None,
         // Only a backend whose server is there: QEMU refuses to start when its audiodev can't connect.
-        "auto" | "" => {
-            let rt_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
-            let up = |d: &str| match d {
-                "pipewire" => rt_dir.as_ref().is_some_and(|r| r.join("pipewire-0").exists()),
-                "pa" => rt_dir.as_ref().is_some_and(|r| r.join("pulse").join("native").exists()),
-                "alsa" => Path::new("/dev/snd").exists(),
-                _ => false,
-            };
-            ["pipewire", "pa", "alsa"].into_iter().find(|d| drivers.iter().any(|x| x == d) && up(d)).map(str::to_string)
-        }
+        "auto" | "" => ["pipewire", "pa", "alsa"].into_iter().find(|d| drivers.iter().any(|x| x == d) && audio_up(d)).map(str::to_string),
         d => Some(d.to_string()),
     }
 }
+
+/// Whether the sound server for a QEMU audiodev driver is there to connect to.
+fn audio_up(driver: &str) -> bool {
+    let rt_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    match driver {
+        "pipewire" => rt_dir.as_ref().is_some_and(|r| r.join("pipewire-0").exists()),
+        "pa" => rt_dir.as_ref().is_some_and(|r| r.join("pulse").join("native").exists()),
+        "alsa" => Path::new("/dev/snd").exists(),
+        _ => false,
+    }
+}
+
+/// Some sound server is running, whether or not this QEMU has a driver for it.
+pub fn audio_server_up() -> bool { ["pipewire", "pa"].into_iter().any(audio_up) }
 
 const AUDIO_DEVICE: &str = "usb-audio,id=audio,bus=xhci.0,audiodev=snd0";
 
