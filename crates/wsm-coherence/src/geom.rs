@@ -150,9 +150,12 @@ pub struct HostWin {
 
 pub const MENUBAR_KEY: u64 = 0;
 const SYSTEM: [&str; 2] = ["Window Server", "Dock"];
+/// Notification banners: their own host window each (placed top right by the session agent), not
+/// part of the menu bar, which would otherwise stretch down to them.
+const NOTIFY: [&str; 2] = ["NotificationCenter", "Notification Center"];
 
 pub fn layout(wins: &[GWin], screen: Rect) -> Vec<HostWin> {
-    let normal = |w: &GWin| w.layer == 0 && w.w >= 50 && w.h >= 30 && !SYSTEM.contains(&w.owner.as_str());
+    let normal = |w: &GWin| (w.layer == 0 || NOTIFY.contains(&w.owner.as_str())) && w.w >= 50 && w.h >= 30 && !SYSTEM.contains(&w.owner.as_str());
     let mut host: Vec<(HostWin, Vec<usize>)> = Vec::new(); // (window, indices of its guest parts)
     let mut bar = HostWin { key: MENUBAR_KEY, pid: 0, app: "macOS".into(), title: "macOS menu bar".into(), rect: Rect::default(), occluders: vec![] };
     let mut bar_parts = Vec::new();
@@ -244,6 +247,11 @@ mod tests {
 
     #[test]
     fn fake_spec_parses() {
+        let screen = Rect::new(0, 0, 1920, 1080);
+        let wins = vec![w(9, 1, "Window Server", 25, 0, 0, 1920, 24), w(7, 5, "NotificationCenter", 23, 1540, 40, 370, 90)];
+        let l = layout(&wins, screen);
+        assert_eq!(l[0].rect, Rect::new(0, 0, 1920, 24), "the banner does not stretch the menu bar");
+        assert!(l.iter().any(|h| h.key == 7 && h.app == "NotificationCenter"));
         let f = fake("1:0,0,100,80;2:50,50,200,100:Notes");
         assert_eq!(f.len(), 2);
         assert_eq!(f[1].owner, "Notes");

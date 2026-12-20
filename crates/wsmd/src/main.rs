@@ -93,6 +93,7 @@ fn dispatch(mgr: &Arc<Manager>, req: Request, s: Stream, mut w: Stream) -> Resul
         "snapshot" => mgr.snapshot(n, a["action"].as_str().unwrap_or("list"), a["tag"].as_str().unwrap_or_default()),
         "mount" => mgr.mount(n),
         "share" => mgr.share(a["folder"].as_str().unwrap_or_default()),
+        "resolution" => mgr.set_resolution(n, a["resolution"].as_str().unwrap_or_default()),
         "gui" => mgr.gui(n, a["action"].as_str().unwrap_or("start")),
         "lease" => { mgr.lease(n, a["delta"].as_i64().unwrap_or(0) as i32); Ok(json!({})) }
         "quit" => {

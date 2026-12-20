@@ -38,6 +38,11 @@ pub fn qnum(evdev: u32) -> Option<u32> {
 }
 
 pub const LEFT_META: u32 = 0xdb;
+
+/// Ctrl <-> Command (Super), both sides.
+pub fn swap_ctrl_cmd(q: u32) -> u32 {
+    match q { 0x1d => 0xdb, 0xdb => 0x1d, 0x9d => 0xdc, 0xdc => 0x9d, x => x }
+}
 pub const KEY_W: u32 = 0x11;
 
 #[cfg(test)]

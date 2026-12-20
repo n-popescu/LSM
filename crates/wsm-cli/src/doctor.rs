@@ -266,6 +266,13 @@ fn host_checks(r: &mut Report, home: &Path, rt: &Runtime, fix: bool) {
     if let Some((w, h, hz)) = wsm_core::hypr::focused_monitor() {
         let (gw, gh) = wsm_core::hypr::guest_resolution(w, h);
         r.ok("monitor", format!("{w}x{h}@{hz:.0} -> guest desktop {gw}x{gh}"));
+        let inst = wsm_core::config::load().session.instance;
+        if let Ok(home) = paths::home()
+            && let Ok(m) = wsm_core::manifest::Manifest::load(&paths::InstanceDirs::new(&home, &inst).manifest())
+            && !m.gpu && m.display != format!("{gw}x{gh}") {
+            r.warn("desktop size", format!("'{inst}' draws {} but this monitor wants {gw}x{gh}: macOS is scaled, so blurrier or wasting CPU", m.display),
+                format!("wsm -n {inst} resolution auto (applies at the next cold boot)"));
+        }
     }
     let wl = hostinfo::which("wl-copy").is_some() && hostinfo::which("wl-paste").is_some();
     r.check(wl, Status::Warn, "clipboard bridge", "wl-clipboard present", "wl-clipboard missing: no copy/paste with macOS", "sudo pacman -S wl-clipboard");
@@ -279,6 +286,12 @@ fn host_checks(r: &mut Report, home: &Path, rt: &Runtime, fix: bool) {
             format!("set display = \"viewer\" in {} (better with the patched QEMU), or log out with `wsm session exit`",
                 wsm_core::config::path().map(|p| p.display().to_string()).unwrap_or_else(|| "config.toml".into()))),
         wsm_core::provider::Display::Vnc => r.ok("display", format!("viewer over the VNC socket (display = {:?}): VMs survive logging out", cfg.display)),
+    }
+    match (cfg.audio.as_str(), wsm_core::provider::audio_backend(rt)) {
+        ("off", _) => r.info("sound", "off (audio = \"off\")"),
+        (_, Some(b)) => r.ok("sound", format!("macOS plays through {b} (USB audio device)")),
+        (_, None) => r.warn("sound", "no sound server QEMU can use: macOS will be silent",
+            "start PipeWire (systemctl --user start pipewire pipewire-pulse) or set audio in config.toml"),
     }
     if hypr.is_some() {
         let ws = wsm_core::hypr::instance().map(|i| std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_default().join(format!("wsm-session-{}.sock", i.signature)));

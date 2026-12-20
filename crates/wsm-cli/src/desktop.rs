@@ -330,39 +330,207 @@ pub fn clip(name: &str, action: &str) -> Result<i32> {
     Ok(0)
 }
 
-/// Two-way text clipboard until the VM stops. Polling both sides (500 ms) keeps it simple and
-/// cheap: the guest read is one round trip on the multiplexed SSH connection.
+/// What a clipboard holds, as far as the bridge cares. Files are host paths.
+#[derive(Debug, Clone, PartialEq)]
+enum Clip { Text(Vec<u8>), Image(Vec<u8>), Files(Vec<PathBuf>) }
+
+const IMAGE_MAX: usize = 32 << 20;
+
+/// macOS side: one long-running JXA process that watches the pasteboard's change count (in-process,
+/// no polling over SSH) and says what changed: `text`, `image <bytes>` (PNG written to
+/// `~/.wsm/clip.png`) or `files<TAB>path<TAB>...`.
+const GUEST_WATCH: &str = r#"ObjC.import('AppKit');ObjC.import('Foundation');
+var pb=$.NSPasteboard.generalPasteboard,last=pb.changeCount,home=$.NSHomeDirectory().js;
+var out=$.NSFileHandle.fileHandleWithStandardOutput;
+function say(s){out.writeData($(s+"\n").dataUsingEncoding($.NSUTF8StringEncoding));}
+$.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(home+'/.wsm',true,$(),$());
+say('ready');
+while(true){delay(0.3);var c=pb.changeCount;if(c==last)continue;last=c;
+var types=ObjC.deepUnwrap(pb.types)||[];
+if(types.indexOf('public.file-url')>=0){var urls=pb.readObjectsForClassesOptions($([$.NSURL]),$.NSDictionary.dictionary);var a=[];
+for(var i=0;urls&&i<urls.count;i++){var u=urls.objectAtIndex(i);if(u.isFileURL)a.push(u.path.js);}
+if(a.length){say('files\t'+a.join('\t'));continue;}}
+if(types.indexOf('public.utf8-plain-text')>=0){say('text');continue;}
+var d=pb.dataForType('public.png');
+if(d.isNil()){var t=pb.dataForType('public.tiff');if(!t.isNil()){var r=$.NSBitmapImageRep.imageRepWithData(t);if(!r.isNil())d=r.representationUsingTypeProperties(4,$.NSDictionary.dictionary);}}
+if(!d.isNil()){d.writeToFileAtomically(home+'/.wsm/clip.png',true);say('image\t'+d.length);continue;}}"#;
+
+/// Put a PNG or files on the macOS pasteboard (`$1`: PNG path, or `files` with paths following).
+const GUEST_SET: &str = r#"ObjC.import('AppKit');function run(a){var pb=$.NSPasteboard.generalPasteboard;pb.clearContents;
+if(a[0]=='files'){var u=[];for(var i=1;i<a.length;i++)u.push($.NSURL.fileURLWithPath(a[i]));return pb.writeObjects($(u));}
+return pb.setDataForType($.NSData.dataWithContentsOfFile(a[0]),'public.png');}"#;
+
+fn host_types() -> Vec<String> {
+    Command::new("wl-paste").arg("--list-types").stderr(Stdio::null()).output().ok().filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect()).unwrap_or_default()
+}
+
+fn host_read(t: &str) -> Option<Vec<u8>> {
+    let o = Command::new("wl-paste").args(["--no-newline", "--type", t]).stderr(Stdio::null()).output().ok()?;
+    o.status.success().then_some(o.stdout)
+}
+
+/// `file:///a%20b` -> `/a b`
+fn uri_path(u: &str) -> Option<PathBuf> {
+    let p = u.trim().strip_prefix("file://")?;
+    let p = p.strip_prefix("localhost").unwrap_or(p);
+    p.starts_with('/').then(|| PathBuf::from(crate::linuxapps::url_decode(&p.replace('+', "%2B"))))
+}
+
+fn host_clip() -> Option<Clip> {
+    let types = host_types();
+    let has = |t: &str| types.iter().any(|x| x == t);
+    if has("text/uri-list") && let Some(list) = host_read("text/uri-list") {
+        let files: Vec<PathBuf> = String::from_utf8_lossy(&list).lines().filter(|l| !l.starts_with('#')).filter_map(uri_path).collect();
+        if !files.is_empty() { return Some(Clip::Files(files)); }
+    }
+    let text = types.iter().any(|t| t.starts_with("text/plain") || t == "UTF8_STRING" || t == "STRING" || t == "TEXT");
+    if !text && has("image/png") { return host_read("image/png").filter(|d| d.len() <= IMAGE_MAX).map(Clip::Image); }
+    host_get().filter(|h| h.len() <= CLIP_MAX).map(Clip::Text)
+}
+
+fn host_put(c: &Clip) -> bool {
+    let (ty, data) = match c {
+        Clip::Text(d) => return host_set(d),
+        Clip::Image(d) => ("image/png", d.clone()),
+        Clip::Files(f) => ("text/uri-list", f.iter().map(|p| format!("{}\r\n", crate::shared::file_uri(p))).collect::<String>().into_bytes()),
+    };
+    let Ok(mut ch) = Command::new("wl-copy").args(["--type", ty]).stdin(Stdio::piped()).stderr(Stdio::null()).spawn() else { return false };
+    let _ = ch.stdin.take().map(|mut i| i.write_all(&data));
+    ch.wait().is_ok_and(|s| s.success())
+}
+
+impl Guest {
+    /// The clipboard as the watcher described it.
+    fn read(&self, line: &str, name: &str) -> Option<Clip> {
+        let mut p = line.split('\t');
+        match p.next()? {
+            "text" => self.get().filter(|v| !v.is_empty() && v.len() <= CLIP_MAX).map(Clip::Text),
+            "image" => {
+                let o = self.cmd("cat ~/.wsm/clip.png").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+                (o.status.success() && !o.stdout.is_empty() && o.stdout.len() <= IMAGE_MAX).then_some(Clip::Image(o.stdout))
+            }
+            "files" => {
+                let paths = crate::shared::Paths::load(name);
+                let files: Vec<PathBuf> = p.filter_map(|g| paths.guest_to_host(g).or_else(|| { log::info!("clipboard: {g} is not in a shared folder; not offered to Linux"); None })).collect();
+                (!files.is_empty()).then_some(Clip::Files(files))
+            }
+            _ => None,
+        }
+    }
+
+    fn put(&self, c: &Clip, name: &str) -> bool {
+        match c {
+            Clip::Text(d) => self.set(d),
+            Clip::Image(d) => {
+                let Ok(mut ch) = self.cmd(&format!("mkdir -p ~/.wsm && cat > ~/.wsm/clip-in.png && osascript -l JavaScript -e {} \"$HOME/.wsm/clip-in.png\" >/dev/null", crate::linuxapps::sq(GUEST_SET)))
+                    .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+                let _ = ch.stdin.take().map(|mut i| i.write_all(d));
+                ch.wait().is_ok_and(|s| s.success())
+            }
+            Clip::Files(f) => {
+                let paths = crate::shared::Paths::load(name);
+                let g: Vec<String> = f.iter().filter_map(|p| paths.host_to_guest(p)).collect();
+                if g.is_empty() {
+                    // Not in a shared folder: macOS gets the paths as text, which is what a paste into a terminal wants anyway.
+                    return self.set(f.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n").as_bytes());
+                }
+                let args: String = g.iter().map(|x| format!(" {}", crate::linuxapps::sq(x))).collect();
+                self.cmd(&format!("osascript -l JavaScript -e {} files{args} >/dev/null", crate::linuxapps::sq(GUEST_SET)))
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+            }
+        }
+    }
+}
+
+fn describe(c: &Clip) -> String {
+    match c { Clip::Text(d) => format!("text, {} bytes", d.len()), Clip::Image(d) => format!("image, {} KiB", d.len() / 1024), Clip::Files(f) => format!("{} file(s)", f.len()) }
+}
+
+enum Ev { Host, Guest(String), GuestGone }
+
+/// Two-way clipboard (text, images, files) until the VM stops. Both sides push changes: Linux
+/// through `wl-paste --watch`, macOS through the JXA watcher on the shared SSH connection.
 fn sync(name: &str, g: &Guest) -> Result<()> {
     let d = dirs(name)?;
     log::info!("clipboard sync '{name}': started");
-    let mut last = host_get().unwrap_or_default();
-    let (mut gone, mut guest_failures) = (0, 0u32);
-    loop {
-        std::thread::sleep(Duration::from_millis(500));
+    let (tx, rx) = std::sync::mpsc::channel::<Ev>();
+    let mut host_watch = {
+        let tx = tx.clone();
+        let mut ch = Command::new("wl-paste").args(["--watch", "sh", "-c", "cat >/dev/null; echo"])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("wl-paste --watch")?;
+        let out = ch.stdout.take().unwrap();
+        std::thread::spawn(move || { for _ in std::io::BufRead::lines(std::io::BufReader::new(out)) { if tx.send(Ev::Host).is_err() { break; } } });
+        ch
+    };
+    let start_guest = |tx: std::sync::mpsc::Sender<Ev>| -> Option<std::process::Child> {
+        let mut ch = g.cmd(&format!("exec osascript -l JavaScript -e {}", crate::linuxapps::sq(GUEST_WATCH)))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let out = ch.stdout.take()?;
+        std::thread::spawn(move || {
+            for l in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) { if tx.send(Ev::Guest(l)).is_err() { return; } }
+            let _ = tx.send(Ev::GuestGone);
+        });
+        Some(ch)
+    };
+    let mut guest_watch: Option<std::process::Child> = None;
+    let mut next_guest_try = Instant::now();
+    let mut last = host_clip();
+    let mut gone = 0;
+    let mut fails = 0u32;
+    let result = loop {
+        if guest_watch.is_none() && Instant::now() >= next_guest_try {
+            guest_watch = start_guest(tx.clone());
+            next_guest_try = Instant::now() + Duration::from_secs(5);
+        }
+        let ev = rx.recv_timeout(Duration::from_secs(1));
         if provider::running_pid(&d).is_none() {
             gone += 1;
-            if gone > 20 { log::info!("clipboard sync '{name}': VM stopped, exiting"); return Ok(()); }
+            if gone > 10 { log::info!("clipboard sync '{name}': VM stopped, exiting"); break Ok(()); }
             continue;
         }
         gone = 0;
-        if let Some(h) = host_get().filter(|h| h.len() <= CLIP_MAX && *h != last) {
-            if g.set(&h) { log::debug!("clipboard: host -> macOS, {} bytes", h.len()); last = h; }
-            else { log::warn!("clipboard: copying {} bytes to macOS failed (pbcopy)", h.len()); }
-            continue;
-        }
-        match g.get() {
-            Some(v) => {
-                guest_failures = 0;
-                if !v.is_empty() && v.len() <= CLIP_MAX && v != last {
-                    if host_set(&v) { log::debug!("clipboard: macOS -> host, {} bytes", v.len()); last = v; }
-                    else { log::warn!("clipboard: wl-copy failed ({} bytes)", v.len()); }
-                }
+        match ev {
+            Ok(Ev::Host) => {
+                let Some(c) = host_clip() else { continue };
+                if Some(&c) == last.as_ref() { continue; }
+                if g.put(&c, name) { log::debug!("clipboard: Linux -> macOS ({})", describe(&c)); }
+                else { log::warn!("clipboard: copying to macOS failed ({})", describe(&c)); }
+                last = Some(c);
             }
-            None => {
-                guest_failures += 1;
-                // Every 30 s while it keeps failing: usually no logged-in macOS desktop session.
-                if guest_failures % 60 == 10 { log::warn!("clipboard: reading the macOS clipboard keeps failing ({guest_failures} times); is a user logged in on the desktop?"); }
+            Ok(Ev::Guest(l)) if l == "ready" => { fails = 0; log::debug!("clipboard: macOS watcher running"); }
+            Ok(Ev::Guest(l)) => {
+                let Some(c) = g.read(&l, name) else { continue };
+                if Some(&c) == last.as_ref() { continue; }
+                if host_put(&c) { log::debug!("clipboard: macOS -> Linux ({})", describe(&c)); }
+                else { log::warn!("clipboard: wl-copy failed ({})", describe(&c)); }
+                last = Some(c);
             }
+            Ok(Ev::GuestGone) => {
+                if let Some(mut c) = guest_watch.take() { let _ = c.kill(); let _ = c.wait(); }
+                fails += 1;
+                // Usually nobody logged in on the macOS desktop yet, or the VM was suspended.
+                if fails % 12 == 3 { log::warn!("clipboard: the macOS clipboard watcher keeps stopping ({fails} times); is a user logged in on the desktop?"); }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break Ok(()),
         }
+    };
+    let _ = host_watch.kill();
+    if let Some(mut c) = guest_watch { let _ = c.kill(); }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uri_lists() {
+        assert_eq!(uri_path("file:///home/n/a%20b+c.png"), Some(PathBuf::from("/home/n/a b+c.png")));
+        assert_eq!(uri_path("file://localhost/x"), Some(PathBuf::from("/x")));
+        assert_eq!(uri_path("https://x"), None);
+        let p = PathBuf::from("/home/n/a b+c.png");
+        assert_eq!(uri_path(&crate::shared::file_uri(&p)), Some(p));
     }
 }

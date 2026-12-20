@@ -95,6 +95,8 @@ pub struct State {
     viewporter: Option<wp_viewporter::WpViewporter>,
     mode: Mode,
     as_window: bool,
+    /// Apps mode: Ctrl acts as Command (Ctrl+C copies in macOS apps, as in Linux ones).
+    swap_ctrl_cmd: bool,
     /// The desktop surface asked for the keyboard (`focus`); hand it back once it has it.
     exclusive: bool,
     pointer: Option<wl_pointer::WlPointer>,
@@ -475,7 +477,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         use wl_keyboard::Event as E;
         match e {
             E::Key { key, state, .. } => {
-                let Some(q) = keys::qnum(key) else { return };
+                let Some(mut q) = keys::qnum(key) else { return };
+                if s.swap_ctrl_cmd && s.mode == Mode::Apps { q = keys::swap_ctrl_cmd(q); }
                 let down = matches!(state, WEnum::Value(wl_keyboard::KeyState::Pressed));
                 if down { if !s.pressed.contains(&q) { s.pressed.push(q); } } else { s.pressed.retain(|&p| p != q); }
                 s.rfb.key(down, q);
@@ -509,6 +512,8 @@ pub struct Opts {
     pub window: bool,
     /// Read `apps` / `desktop` / `focus` commands from stdin.
     pub control: bool,
+    /// In apps mode, Ctrl and Command (Super) trade places.
+    pub swap_ctrl_cmd: bool,
 }
 
 pub fn run(o: Opts) -> Result<()> {
@@ -548,7 +553,7 @@ pub fn run(o: Opts) -> Result<()> {
         wm: globals.bind(&qh, 1..=6, ())?,
         layer_shell: globals.bind(&qh, 1..=4, ()).ok(),
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
-        mode: o.mode, as_window: o.window, exclusive: false,
+        mode: o.mode, as_window: o.window, swap_ctrl_cmd: o.swap_ctrl_cmd, exclusive: false,
         pointer: None, keyboard: None,
         wins: HashMap::new(), by_surface: HashMap::new(),
         fb: fb.clone(), rfb, ssh: o.ssh.clone(), geom, guest: Vec::new(),

@@ -14,13 +14,13 @@
 //! needed). `wsm session start` is a display-manager session: Hyprland that starts in macOS mode and
 //! suspends the VM when you log out.
 use crate::linuxapps::{self, App};
-use crate::macapps;
+use crate::{macapps, settings, shared, tray};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -139,6 +139,8 @@ enum Job {
     Init,
     Open(App),
     Launcher,
+    /// Dark mode etc. may have changed on Linux since the last switch.
+    Settings,
 }
 
 struct Agent {
@@ -186,7 +188,9 @@ impl Agent {
         let exe = self.exe.with_file_name("wsm-coherence");
         anyhow::ensure!(exe.exists(), "{} not found next to wsm", exe.display());
         let log = std::fs::File::create(d.logs().join("coherence.log"))?;
-        let mut child = Command::new(exe).arg("--vnc").arg(d.vnc_sock())
+        let mut cmd = Command::new(exe);
+        if self.cfg.swap_ctrl_cmd { cmd.arg("--swap-ctrl-cmd"); }
+        let mut child = cmd.arg("--vnc").arg(d.vnc_sock())
             .args(["--ssh-port", &self.target.1.to_string(), "--user", &self.target.0]).arg("--key").arg(&self.target.2)
             .args(["--mode", if mode == Mode::MacOs { "desktop" } else { "apps" }, "--control"])
             .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(log).spawn()?;
@@ -237,6 +241,7 @@ impl Agent {
                     cmds.push(format!("setfloating address:{}", c.address));
                 }
                 hypr::batch(&cmds);
+                self.job(Job::Settings);
             }
             Mode::Linux => {
                 self.coherence_cmd("apps");
@@ -274,6 +279,7 @@ impl Agent {
     }
 
     fn on_open(&self, addr: String, ws: &str, class: &str, title: &str) {
+        if class == NOTIFY_CLASS { place_notification(&addr); return; }
         if is_ours(class) { return; }
         let app = self.app_for(class, title);
         let mac = *self.mode.lock().unwrap() == Mode::MacOs && ws == MAC_WS;
@@ -344,6 +350,18 @@ impl Agent {
                     if let Err(e) = crate::ensure_running(&self.name, true) { log::warn!("session: SSH did not come up: {e:#}"); continue; }
                     let script = format!("mkdir -p ~/.wsm && umask 077 && printf '%s %s\\n' {port} {} > ~/.wsm/bridge", linuxapps::sq(&token));
                     if let Err(e) = wsm_core::ssh::exec(&t, &[script]) { log::warn!("session: writing ~/.wsm/bridge: {e:#}"); }
+                    match wsm_core::ssh::exec(&t, &[settings::session_script()]) {
+                        Ok(o) => for l in String::from_utf8_lossy(&o.stdout).lines() { log::info!("session: {l}"); },
+                        Err(e) => log::warn!("session: macOS login/lock settings: {e:#}"),
+                    }
+                    if self.cfg.share_folders && let Err(e) = shared::setup(&self.name, &t) { log::warn!("session: shared folders: {e:#}"); }
+                    if self.cfg.sync_settings { settings::apply(&self.name, &t); }
+                    if self.cfg.tray {
+                        match wsm_core::ssh::exec(&t, &[tray::install_script()]) {
+                            Ok(o) => for l in String::from_utf8_lossy(&o.stdout).lines() { log::info!("session: {l}"); },
+                            Err(e) => log::warn!("session: Linux tray in macOS: {e:#}"),
+                        }
+                    }
                     if !self.cfg.dock_apps { continue; }
                     // macOS apps -> Linux launchers, then Linux apps -> macOS (named apart where they clash).
                     let linux_names: std::collections::HashSet<String> = self.catalog.lock().unwrap().iter().map(|a| a.name.to_lowercase()).collect();
@@ -363,6 +381,7 @@ impl Agent {
                     }
                 }
                 Job::Open(a) => self.open_stand_in(&t, &a),
+                Job::Settings => if self.cfg.sync_settings { settings::apply(&self.name, &t) },
                 Job::Launcher => {
                     let cmd = format!("{} || {}", linuxapps::gui_open("-a Apps"), linuxapps::gui_open("-a Launchpad"));
                     match wsm_core::ssh::exec(&t, &[cmd]) {
@@ -375,6 +394,20 @@ impl Agent {
         }
     }
 
+    /// A file outside the shared folders (and the sshfs mount): copy it to the host's cache. Edits
+    /// stay on the Linux copy, which is why the shared folders are the place to keep work.
+    fn fetch_from_guest(&self, guest: &str) -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?
+            .join("wsm").join("from-macos").join(format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()));
+        std::fs::create_dir_all(&base).ok()?;
+        let file = Path::new(guest).file_name()?;
+        let dest = base.join(file);
+        let t = self.t();
+        let o = wsm_core::ssh::exec(&t, &[format!("cat {}", linuxapps::sq(guest))]).ok().filter(|o| o.status.success())?;
+        std::fs::write(&dest, &o.stdout).ok()?;
+        Some(dest)
+    }
+
     fn open_stand_in(&self, t: &Target, a: &App) {
         let path = format!("\"$HOME/Applications/Linux/\"{}.app", linuxapps::sq(&linuxapps::bundle_name(&a.name)));
         let have = wsm_core::ssh::exec(t, &[format!("test -d {path}")]).is_ok_and(|o| o.status.success());
@@ -382,6 +415,19 @@ impl Agent {
         self.host_opened.lock().unwrap().insert(a.id.clone(), Instant::now());
         if let Err(e) = wsm_core::ssh::exec(t, &[linuxapps::gui_open(&format!("-g -a {path}"))]) { log::debug!("session: opening the stand-in of {}: {e:#}", a.name); }
     }
+}
+
+/// macOS notification banners (wsm-coherence gives them their own window).
+const NOTIFY_CLASS: &str = "wsm.macos.notificationcenter";
+
+/// A macOS banner in Linux mode: floating, on every workspace, top right, without taking focus.
+fn place_notification(addr: &str) {
+    let mut cmds = vec![format!("setfloating address:{addr}"), format!("pin address:{addr}")];
+    if let (Some((x, y, w, _)), Some(c)) = (hypr::focused_area(), hypr::clients().into_iter().find(|c| c.address == addr)) {
+        cmds.push(format!("movewindowpixel exact {} {},address:{addr}", x + w - c.size.0 - 12, y + 12));
+    }
+    if hypr::active_window().as_deref() == Some(addr) { cmds.push("focuscurrentorlast".into()); }
+    hypr::batch(&cmds);
 }
 
 fn is_ours(class: &str) -> bool { class.starts_with("wsm.macos.") || class == "qemu" || class == "wsm-coherence" }
@@ -412,6 +458,28 @@ impl linuxapps::Host for Agent {
     fn alive(&self, id: &str) -> String {
         let yes = self.window_of(id).is_some() || recent(&self.launched, id, Duration::from_secs(30)) || recent(&self.host_opened, id, Duration::from_secs(10));
         if yes { "yes".into() } else { "no".into() }
+    }
+    fn open(&self, id: &str, args: &[String]) -> String {
+        let Some(exec) = self.catalog.lock().unwrap().iter().find(|a| a.id == id).and_then(|a| a.exec_raw.clone()) else { return "unknown".into() };
+        let paths = shared::Paths::load(&self.name);
+        let mut host_args = Vec::new();
+        for a in args {
+            if a.contains("://") && !a.starts_with("file://") { host_args.push(a.clone()); continue; }
+            let g = a.strip_prefix("file://").unwrap_or(a);
+            match paths.guest_to_host(g) {
+                Some(p) if p.exists() => host_args.push(p.display().to_string()),
+                _ => match self.fetch_from_guest(g) {
+                    Some(p) => host_args.push(p.display().to_string()),
+                    None => log::warn!("session: could not bring {g} over from macOS"),
+                },
+            }
+        }
+        if host_args.is_empty() && !args.is_empty() { return "error".into(); }
+        let cmd = linuxapps::exec_with(&exec, &host_args);
+        log::info!("session: opening {} item(s) with {id} from macOS: {cmd}", host_args.len());
+        self.launched.lock().unwrap().insert(id.to_string(), Instant::now());
+        hypr::batch(&[format!("exec {cmd}")]);
+        "ok".into()
     }
     fn close(&self, id: &str) -> String {
         let addrs: Vec<String> = self.windows.lock().unwrap().iter().filter(|(_, w)| w.app == id).map(|(a, _)| a.clone()).collect();
@@ -549,6 +617,11 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     let _ = std::fs::remove_file(&ctl);
     if let Some((mut c, stdin)) = agent.coherence.lock().unwrap().take() { drop(stdin); let _ = c.wait(); }
     let _ = std::fs::remove_file(d.root.join("coherence.pid"));
+    if let Some(m) = shared::Paths::load(name).mac_home {
+        // Lazy: a file manager with the folder open would otherwise keep it busy.
+        let tool = ["fusermount3", "fusermount"].into_iter().find_map(wsm_core::hostinfo::which);
+        if let Some(t) = tool { let _ = std::process::Command::new(t).arg("-uz").arg(&m).stderr(std::process::Stdio::null()).status(); }
+    }
     let _ = crate::rpc("lease", name, json!({"delta": -1}));
     log::info!("session agent for '{name}' stopped");
     Ok(0)

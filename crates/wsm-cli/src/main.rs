@@ -12,6 +12,12 @@ mod macapps;
 mod logs;
 #[cfg(unix)]
 mod session;
+#[cfg(unix)]
+mod settings;
+#[cfg(unix)]
+mod shared;
+#[cfg(unix)]
+mod tray;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -183,8 +189,13 @@ enum Cmd {
     /// entry), exit (log out safely), launcher (macOS app launcher)
     #[command(subcommand)]
     Session(SessionCmd),
-    /// Open a macOS app by name, bundle id or path (what the macOS entries in Linux launchers run)
-    OpenApp { app: String },
+    /// Open a macOS app by name, bundle id or path, optionally with files or URLs (what the macOS
+    /// entries in Linux launchers and "Open With" menus run)
+    OpenApp {
+        app: String,
+        /// Files or URLs to open with it (Linux paths)
+        files: Vec<String>,
+    },
     /// The shared app list: macOS apps in Linux launchers (rofi, wofi, fuzzel, menus) and Linux apps
     /// in macOS (Dock folder, Launchpad/Apps, Spotlight). `sync` refreshes both (the session agent
     /// does it when it starts); `list` shows the macOS apps Linux knows about.
@@ -199,6 +210,9 @@ enum Cmd {
         #[arg(value_parser = ["always", "on-demand", "off"])]
         mode: Option<String>,
     },
+    /// The macOS desktop size: WxH, or `auto` (fit the focused monitor). Used from the next cold
+    /// boot. No argument: show it and what the monitor would want.
+    Resolution { size: Option<String> },
     /// Disk snapshots of a stopped or suspended instance: save, list, restore, delete
     /// (`wsm snapshot save before-update`, `wsm snapshot restore before-update`)
     Snapshot {
@@ -468,12 +482,13 @@ fn run() -> Result<i32> {
             }
         }
         #[cfg(unix)]
-        Cmd::OpenApp { app } => macapps::open(&session::instance(name), &app),
+        Cmd::OpenApp { app, files } => macapps::open(&session::instance(name), &app, &files),
         #[cfg(unix)]
         Cmd::Apps { action } => macapps::command(&session::instance(name), &action),
         #[cfg(not(unix))]
         Cmd::Mode { .. } | Cmd::Session(_) | Cmd::OpenApp { .. } | Cmd::Apps { .. } => bail!("the two-mode desktop session needs Linux with Hyprland"),
         Cmd::Background { mode } => background(mode),
+        Cmd::Resolution { size } => resolution(name, size),
         Cmd::Doctor { fix, json } => doctor::run(fix, json),
         Cmd::Cp { src, dst, recursive } => {
             ensure_running(name, true)?;
@@ -712,24 +727,37 @@ fn default_mountpoint(name: &str) -> Result<PathBuf> {
 
 #[cfg(not(windows))]
 fn unix_mount(name: &str, dir: Option<String>) -> Result<i32> {
-    let sshfs = wsm_core::hostinfo::which("sshfs").context("sshfs not found: `sudo pacman -S sshfs` (`wsm cp` works without it)")?;
     let dir = match dir { Some(d) => PathBuf::from(d), None => default_mountpoint(name)? };
-    std::fs::create_dir_all(&dir)?;
     ensure_running(name, true)?;
+    let st = sshfs_mount(name, &dir)?;
+    if st.success() {
+        println!("{} -> {name}:~ (sshfs; `wsm unmount` to remove)", dir.display());
+    }
+    Ok(st.code().unwrap_or(1))
+}
+
+/// Mount without starting the VM or printing (the session agent, which has the VM up already).
+#[cfg(not(windows))]
+fn unix_mount_quiet(name: &str, dir: &std::path::Path) -> Result<()> {
+    let st = sshfs_mount(name, dir)?;
+    anyhow::ensure!(st.success(), "sshfs exited with {st}");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn sshfs_mount(name: &str, dir: &std::path::Path) -> Result<std::process::ExitStatus> {
+    let sshfs = wsm_core::hostinfo::which("sshfs").context("sshfs not found: `sudo pacman -S sshfs` (`wsm cp` works without it)")?;
+    std::fs::create_dir_all(dir)?;
     let (m, key) = target_for(name)?;
-    let st = std::process::Command::new(sshfs)
-        .arg(format!("{}@127.0.0.1:", m.user)).arg(&dir)
+    Ok(std::process::Command::new(sshfs)
+        .arg(format!("{}@127.0.0.1:", m.user)).arg(dir)
         .args(["-p", &m.ssh_port.to_string(), "-o", &format!("IdentityFile={}", key.display()),
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
             "-o", "BatchMode=yes", "-o", "reconnect,ServerAliveInterval=15,ServerAliveCountMax=3",
             // Kernel page cache + bigger requests: much faster sequential IO than the defaults.
             "-o", "kernel_cache,auto_cache,max_conns=4",
             "-o", &format!("fsname=wsm-{name}")])
-        .status()?;
-    if st.success() {
-        println!("{} -> {name}:~ (sshfs; `wsm unmount` to remove)", dir.display());
-    }
-    Ok(st.code().unwrap_or(1))
+        .status()?)
 }
 
 #[cfg(not(windows))]
@@ -859,6 +887,30 @@ fn snapshot(name: &str, action: &str, tag: Option<String>) -> Result<i32> {
         "restore" => println!("restored '{tag}'{}", if r["dropped_state"].as_bool() == Some(true) { "; the suspended state was discarded, next start is a cold boot" } else { "" }),
         _ => println!("deleted snapshot '{tag}'"),
     }
+    Ok(0)
+}
+
+/// What the focused monitor wants for the guest desktop (Linux + Hyprland), as `WxH`.
+pub(crate) fn monitor_resolution() -> Option<String> {
+    if cfg!(windows) { return None; }
+    let (w, h, _) = wsm_core::hypr::focused_monitor()?;
+    let (w, h) = wsm_core::hypr::guest_resolution(w, h);
+    Some(format!("{w}x{h}"))
+}
+
+fn resolution(name: &str, size: Option<String>) -> Result<i32> {
+    let want = monitor_resolution();
+    let Some(size) = size else {
+        let st = rpc("status", name, json!({"probe": false}))?;
+        println!("'{name}': {}", st["display"].as_str().unwrap_or("?"));
+        if let Some(w) = want { println!("focused monitor wants {w} (`wsm resolution auto`)"); }
+        return Ok(0);
+    };
+    let size = if size == "auto" { want.context("no monitor found (Hyprland not running?); give WxH")? } else { size };
+    let r = rpc("resolution", name, json!({"resolution": size}))?;
+    if r["changed"] == false { println!("'{name}' already uses {size}"); }
+    else if r["suspended"] == true { println!("'{name}': {size} from the next cold boot (it is suspended: `wsm stop --shutdown` after resuming, then start)"); }
+    else { println!("'{name}': {size} from the next start"); }
     Ok(0)
 }
 

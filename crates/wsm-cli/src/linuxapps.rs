@@ -25,6 +25,10 @@ pub struct App {
     pub exec: Option<String>,
     pub icon: Option<String>,
     pub wm_class: Option<String>,
+    /// The Exec line as written (field codes kept), for opening files with the app.
+    pub exec_raw: Option<String>,
+    /// `MimeType=`: what Finder's "Open With" offers this app for.
+    pub mimes: Vec<String>,
 }
 
 /// Desktop file id -> safe id: letters, digits, `.`, `-`, `_`.
@@ -53,6 +57,8 @@ pub fn parse_desktop(id: &str, text: &str, desktop: &str) -> Option<App> {
         exec: Some(exec),
         icon: kv.get("Icon").map(|s| s.to_string()).filter(|s| !s.is_empty()),
         wm_class: kv.get("StartupWMClass").map(|s| s.to_string()),
+        exec_raw: kv.get("Exec").map(|s| s.to_string()),
+        mimes: kv.get("MimeType").map(|m| m.split(';').filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default(),
     })
 }
 
@@ -68,6 +74,51 @@ pub fn strip_field_codes(exec: &str) -> String {
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The Exec line with files or URLs in place of its field codes (desktop entry spec), as a shell
+/// command. `%f`/`%u` take the first, `%F`/`%U` all; an Exec without any gets them appended.
+pub fn exec_with(exec: &str, args: &[String]) -> String {
+    let words = split_exec(exec);
+    let mut out: Vec<String> = Vec::new();
+    let mut used = false;
+    for w in &words {
+        match w.as_str() {
+            "%F" | "%U" => { out.extend(args.iter().map(|a| sq(a))); used = true; }
+            "%f" | "%u" => { if let Some(a) = args.first() { out.push(sq(a)); } used = true; }
+            _ => {
+                let mut o = String::new();
+                let mut it = w.chars().peekable();
+                while let Some(c) = it.next() {
+                    if c != '%' { o.push(c); continue; }
+                    match it.next() {
+                        Some('%') => o.push('%'),
+                        Some('f' | 'u') => { if let Some(a) = args.first() { o.push_str(a); } used = true; }
+                        _ => {}
+                    }
+                }
+                if !o.is_empty() { out.push(sq(&o)); }
+            }
+        }
+    }
+    if !used { out.extend(args.iter().map(|a| sq(a))); }
+    out.join(" ")
+}
+
+/// Exec quoting: words split on spaces, `"..."` groups with `\` escapes.
+fn split_exec(exec: &str) -> Vec<String> {
+    let (mut words, mut cur, mut q, mut any) = (Vec::new(), String::new(), false, false);
+    let mut it = exec.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => { q = !q; any = true; }
+            '\\' if q => { if let Some(n) = it.next() { cur.push(n); } }
+            ' ' | '\t' if !q => { if any || !cur.is_empty() { words.push(std::mem::take(&mut cur)); any = false; } }
+            _ => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() { words.push(cur); }
+    words
 }
 
 fn data_dirs() -> Vec<PathBuf> {
@@ -129,7 +180,7 @@ pub fn adhoc(class: &str, title: &str) -> App {
         if title.is_empty() { format!("Steam game {g}") } else { title.to_string() }
     } else if !title.is_empty() && title.len() <= 40 { title.to_string() } else { class.to_string() };
     let icon = class.strip_prefix("steam_app_").map(|g| format!("steam_icon_{g}"));
-    App { id: sanitize(&format!("wm-{class}")), name, exec: None, icon, wm_class: Some(class.to_string()) }
+    App { id: sanitize(&format!("wm-{class}")), name, exec: None, icon, wm_class: Some(class.to_string()), exec_raw: None, mimes: Vec::new() }
 }
 
 /// The best PNG (or SVG) for an icon name: absolute paths as they are, else the hicolor theme and
@@ -199,6 +250,25 @@ on call(action)
 	end try
 end call
 
+on openWith(args)
+	-- Files (as POSIX paths) or URLs, opened on Linux; the host maps shared paths or copies the file.
+	try
+		do shell script "c=$(cat \"$HOME/.wsm/bridge\") && /usr/bin/curl -fsS -m 60 -G" & args & " \"http://10.0.2.2:${{c%% *}}/${{c#* }}/open/" & appId & "\""
+	end try
+end openWith
+
+on open theItems
+	set args to ""
+	repeat with f in theItems
+		set args to args & " --data-urlencode " & quoted form of ("p=" & POSIX path of f)
+	end repeat
+	my openWith(args)
+end open
+
+on open location theURL
+	my openWith(" --data-urlencode " & quoted form of ("p=" & theURL))
+end open location
+
 on run
 	my call("launch")
 end run
@@ -236,12 +306,13 @@ end quit
 fn fingerprint(a: &App, icon: Option<&Path>) -> String {
     let icon_t = icon.and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-    format!("v1|{}|{}|{icon_t}", a.id, a.name)
+    format!("v2|{}|{}|{icon_t}|{}", a.id, a.name, a.mimes.join(","))
 }
 
 /// Guest shell script that builds (or rebuilds) one stand-in from `~/.wsm/icons/<id>.png`.
 pub fn build_script(a: &App) -> String {
     let name = bundle_name(&a.name);
+    let doc = doc_types_script(a);
     format!(r#"A="$HOME/Applications/Linux/"{name}".app"
 T=$(mktemp -d)
 cat > "$T/s.applescript" <<'WSM_APPLET'
@@ -253,14 +324,46 @@ if osacompile -s -o "$A" "$T/s.applescript"; then
   /usr/libexec/PlistBuddy -c "Add :CFBundleName string "{name} -c "Add :CFBundleDisplayName string "{name} -c "Add :CFBundleIdentifier string org.wsm.linux."{id} "$P"
   I="$HOME/.wsm/icons/"{id}".png"
   if [ -f "$I" ]; then sips -s format icns "$I" --out "$A/Contents/Resources/applet.icns" >/dev/null 2>&1 || true; fi
-  codesign -f -s - "$A" >/dev/null 2>&1 || true
+{doc}  codesign -f -s - "$A" >/dev/null 2>&1 || true
   touch "$A"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$A" >/dev/null 2>&1 || true
   echo "built "{name}
 else
   echo "failed "{name}
 fi
 rm -rf "$T"
 "#, name = sq(&name), id = sq(&a.id), src = applet_source(&a.id))
+}
+
+/// PlistBuddy lines declaring what the stand-in opens: file extensions from its MIME types (as an
+/// alternate handler, so it never takes over a default from a Mac app) and URL schemes from
+/// `x-scheme-handler/*` (a Linux browser can then be macOS's default browser).
+pub fn doc_types_script(a: &App) -> String {
+    let mime = crate::shared::mime();
+    let mut exts: Vec<String> = Vec::new();
+    let mut schemes: Vec<String> = Vec::new();
+    for m in &a.mimes {
+        if let Some(sch) = m.strip_prefix("x-scheme-handler/") { schemes.push(sch.to_string()); continue; }
+        for e in mime.exts_of(m) { if !exts.contains(&e) { exts.push(e); } }
+    }
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'));
+    exts.retain(|e| ok(e));
+    schemes.retain(|e| ok(e) && e != "file");
+    if exts.is_empty() && schemes.is_empty() { return String::new(); }
+    let mut c = vec![];
+    if !exts.is_empty() {
+        c.extend(["Add :CFBundleDocumentTypes array".to_string(), "Add :CFBundleDocumentTypes:0 dict".into(),
+            "Add :CFBundleDocumentTypes:0:CFBundleTypeName string Document".into(), "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Editor".into(),
+            "Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate".into(), "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions array".into()]);
+        c.extend(exts.iter().take(400).map(|e| format!("Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions: string {e}")));
+    }
+    if !schemes.is_empty() {
+        c.extend(["Add :CFBundleURLTypes array".to_string(), "Add :CFBundleURLTypes:0 dict".into(),
+            "Add :CFBundleURLTypes:0:CFBundleURLName string Links".into(), "Add :CFBundleURLTypes:0:CFBundleURLSchemes array".into()]);
+        c.extend(schemes.iter().map(|s| format!("Add :CFBundleURLTypes:0:CFBundleURLSchemes: string {s}")));
+    }
+    let args: String = c.iter().map(|x| format!(" -c {}", sq(x))).collect();
+    format!("  /usr/libexec/PlistBuddy{args} \"$P\" >/dev/null 2>&1 || true\n")
 }
 
 /// Bring the guest's stand-ins in line with `apps`: build new or changed ones (icons first, in one
@@ -377,14 +480,43 @@ pub trait Host: Send + Sync {
     fn focus(&self, id: &str) -> String;
     fn alive(&self, id: &str) -> String;
     fn close(&self, id: &str) -> String;
+    /// Open files (guest paths) or URLs with the app.
+    fn open(&self, id: &str, args: &[String]) -> String;
 }
 
-/// Parse `GET /<token>/<action>/<id> HTTP/1.x`.
-pub fn parse_request<'a>(line: &'a str, token: &str) -> Option<(&'a str, &'a str)> {
-    let path = line.strip_prefix("GET ")?.split_whitespace().next()?;
+/// `%XX` and `+` decoding of a query value.
+pub fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(v) => { out.push(v); i += 2; }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The `p=` values of a query string.
+pub fn query_params(q: &str) -> Vec<String> {
+    q.split('&').filter_map(|kv| kv.strip_prefix("p=")).map(url_decode).collect()
+}
+
+/// Parse `GET /<token>/<action>/<id>[?query] HTTP/1.x`.
+pub fn parse_request<'a>(line: &'a str, token: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    let target = line.strip_prefix("GET ")?.split_whitespace().next()?;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut p = path.trim_start_matches('/').splitn(3, '/');
     let (t, action, id) = (p.next()?, p.next()?, p.next()?);
-    (t == token && !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))).then_some((action, id))
+    (t == token && !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))).then_some((action, id, query))
 }
 
 /// Serve the bridge on 127.0.0.1 (`port` 0: any free one). Returns the port.
@@ -401,11 +533,14 @@ pub fn serve(port: u16, token: String, host: std::sync::Arc<dyn Host>) -> Result
                 let mut line = String::new();
                 if r.read_line(&mut line).is_err() { return; }
                 let body = match parse_request(line.trim(), &token) {
-                    Some(("launch", id)) => host.launch(id),
-                    Some(("focus", id)) => host.focus(id),
-                    Some(("alive", id)) => host.alive(id),
-                    Some(("close", id)) => host.close(id),
-                    Some((a, _)) => { log::debug!("app bridge: unknown action {a}"); "unknown".into() }
+                    Some(("launch", id, _)) => host.launch(id),
+                    Some(("focus", id, _)) => host.focus(id),
+                    Some(("alive", id, _)) => host.alive(id),
+                    Some(("close", id, _)) => host.close(id),
+                    Some(("open", id, q)) => host.open(id, &query_params(q)),
+                    Some(("tray", "list", _)) => crate::tray::list(),
+                    Some(("tray", id, q)) => crate::tray::act(id, query_params(q).first().map(String::as_str).unwrap_or("activate")),
+                    Some((a, _, _)) => { log::debug!("app bridge: unknown action {a}"); "unknown".into() }
                     None => { log::warn!("app bridge: refused a request (bad token or path)"); "denied".into() }
                 };
                 let code = if body == "denied" { "403 Forbidden" } else { "200 OK" };
@@ -434,6 +569,20 @@ mod tests {
     }
 
     #[test]
+    fn opens_files_through_exec() {
+        assert_eq!(exec_with("gimp-2.10 %U", &["/a b.png".into(), "/c".into()]), "'gimp-2.10' '/a b.png' '/c'");
+        assert_eq!(exec_with("\"/opt/My App/run\" --file=%f -x", &["/it's".into()]), "'/opt/My App/run' '--file=/it'\\''s' '-x'");
+        assert_eq!(exec_with("mpv", &["/v.mkv".into()]), "'mpv' '/v.mkv'");
+        assert_eq!(exec_with("foo %i %c %%x", &[]), "'foo' '%x'");
+        let a = parse_desktop("gimp", "[Desktop Entry]\nType=Application\nName=GIMP\nExec=gimp %U\nMimeType=image/png;x-scheme-handler/https;\n", "").unwrap();
+        assert_eq!(a.mimes, vec!["image/png", "x-scheme-handler/https"]);
+        let sc = doc_types_script(&a);
+        assert!(sc.contains("CFBundleURLSchemes: string https"), "{sc}");
+        if !crate::shared::mime().exts_of("image/png").is_empty() { assert!(sc.contains("CFBundleTypeExtensions: string png") && sc.contains("LSHandlerRank string Alternate"), "{sc}"); }
+        assert!(std::process::Command::new("sh").args(["-n", "-c", &build_script(&a)]).status().unwrap().success());
+    }
+
+    #[test]
     fn matches_windows_to_apps() {
         let apps = vec![
             parse_desktop("firefox", FIREFOX, "").unwrap(),
@@ -453,7 +602,9 @@ mod tests {
 
     #[test]
     fn bridge_requests_and_names() {
-        assert_eq!(parse_request("GET /tok/focus/org.mozilla.firefox HTTP/1.1", "tok"), Some(("focus", "org.mozilla.firefox")));
+        assert_eq!(parse_request("GET /tok/focus/org.mozilla.firefox HTTP/1.1", "tok"), Some(("focus", "org.mozilla.firefox", "")));
+        assert_eq!(parse_request("GET /tok/open/gimp?p=%2FUsers%2Fa%20b.png&p=x HTTP/1.1", "tok"), Some(("open", "gimp", "p=%2FUsers%2Fa%20b.png&p=x")));
+        assert_eq!(query_params("p=%2FUsers%2Fa%20b.png&p=c+d&q=1&p=50%"), vec!["/Users/a b.png", "c d", "50%"]);
         assert_eq!(parse_request("GET /bad/focus/x HTTP/1.1", "tok"), None);
         assert_eq!(parse_request("GET /tok/focus/../etc HTTP/1.1", "tok"), None);
         assert_eq!(parse_request("POST /tok/focus/x HTTP/1.1", "tok"), None);
@@ -484,6 +635,7 @@ mod tests {
             fn focus(&self, _: &str) -> String { "ok".into() }
             fn alive(&self, id: &str) -> String { if id == "a" { "yes".into() } else { "no".into() } }
             fn close(&self, _: &str) -> String { "ok".into() }
+            fn open(&self, id: &str, a: &[String]) -> String { format!("{id}:{}", a.join("|")) }
         }
         let port = serve(0, "t0k".into(), std::sync::Arc::new(H)).unwrap();
         let get = |p: &str| {
@@ -496,5 +648,6 @@ mod tests {
         assert!(get("/t0k/alive/a").ends_with("\r\n\r\nyes"));
         assert!(get("/t0k/launch/firefox").ends_with("launched firefox"));
         assert!(get("/nope/alive/a").starts_with("HTTP/1.0 403"));
+        assert!(get("/t0k/open/gimp?p=%2Fa%20b&p=c").ends_with("gimp:/a b|c"));
     }
 }

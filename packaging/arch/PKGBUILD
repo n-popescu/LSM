@@ -12,13 +12,15 @@ depends=('qemu-system-x86' 'qemu-img' 'qemu-ui-gtk' 'edk2-ovmf' 'openssh' 'gcc-l
 makedepends=('cargo' 'perl' 'make')
 optdepends=(
   '7zip: wsm base build / build-lite (reads the installer ISO)'
-  'sshfs: wsm mount (guest home as a local directory)'
+  'sshfs: wsm mount, and the macOS home in your file manager during the session'
   'curl: wsm base import from a URL'
   'pciutils: GPU names in wsm doctor'
-  'wl-clipboard: two-way clipboard with macOS (wsm gui / wsm clip)'
+  'wl-clipboard: clipboard with macOS: text, images, files (wsm clip)'
   'hyprland: desktop on its own workspace, shown and hidden by wsm gui'
   'tigervnc: viewer when QEMU has no GTK UI or for headless sessions'
   'librsvg: SVG app icons for the Linux apps in the macOS Dock (wsm mode)'
+  'desktop-file-utils: macOS apps in Linux "Open With" menus (MIME cache)'
+  'qemu-ui-gtk: display = "gtk" (QEMU window on a workspace)'
 )
 install=wsm.install
 backup=('etc/modprobe.d/wsm-kvm.conf')

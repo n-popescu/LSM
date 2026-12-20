@@ -15,6 +15,11 @@
 //! hide_bar = "pkill -USR1 -x waybar"
 //! show_bar = "pkill -USR1 -x waybar"
 //! dock_apps = true          # Linux applications in the macOS Dock and ~/Applications/Linux
+//! share_folders = true      # Linux Desktop/Documents/Downloads/... in macOS ~/Linux; macOS home at ~/wsm/<instance>
+//! sync_settings = true      # dark mode, time zone and keyboard layout follow Linux
+//! sync_wallpaper = false    # the Linux wallpaper (hyprpaper/swww) on the macOS desktop too
+//! swap_ctrl_cmd = false     # Linux mode: Ctrl works as Command in macOS windows (Ctrl+C/V/Z/S...)
+//! tray = true               # Linux tray icons (Waybar's tray) in a "Linux" menu of the macOS menu bar
 //! ```
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -39,6 +44,11 @@ pub struct Session {
     pub hide_bar: String,
     pub show_bar: String,
     pub dock_apps: bool,
+    pub share_folders: bool,
+    pub sync_settings: bool,
+    pub sync_wallpaper: bool,
+    pub tray: bool,
+    pub swap_ctrl_cmd: bool,
 }
 
 impl Default for Config {
@@ -56,6 +66,11 @@ impl Default for Session {
             hide_bar: "pkill -USR1 -x waybar".into(),
             show_bar: "pkill -USR1 -x waybar".into(),
             dock_apps: true,
+            share_folders: true,
+            sync_settings: true,
+            sync_wallpaper: false,
+            tray: true,
+            swap_ctrl_cmd: false,
         }
     }
 }

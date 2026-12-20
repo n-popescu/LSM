@@ -17,6 +17,8 @@ pub struct MacApp {
     pub path: String,
     /// Size of the guest's PNG icon (0: none), to know when to fetch it again.
     pub icon_size: u64,
+    /// MIME types it opens (from `CFBundleDocumentTypes`), for Linux "Open With".
+    pub mimes: Vec<String>,
 }
 
 /// The guest script: list apps (skipping agents, background-only apps and our Linux stand-ins)
@@ -40,7 +42,8 @@ for A in /Applications/*.app /Applications/Utilities/*.app /System/Applications/
     if [ ! -s "$f" ] && qlmanage -t -s 256 -o "$T" "$A" >/dev/null 2>&1; then mv "$T/$(basename "$A").png" "$f" 2>/dev/null; fi
   fi
   s=$(stat -f %z "$f" 2>/dev/null || echo 0)
-  printf '%s\t%s\t%s\t%s\n' "$id" "$(basename "$A" .app)" "$A" "$s"
+  dt=$(plutil -extract CFBundleDocumentTypes json -o - "$P" 2>/dev/null | tr -d '\n\t')
+  printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$(basename "$A" .app)" "$A" "$s" "$dt"
 done
 rm -rf "$T"
 "#;
@@ -49,10 +52,11 @@ pub fn parse_scan(out: &str) -> Vec<MacApp> {
     let mut seen = HashSet::new();
     out.lines().filter_map(|l| {
         let mut p = l.split('\t');
-        let (id, name, path, size) = (p.next()?, p.next()?, p.next()?, p.next().unwrap_or("0"));
+        let (id, name, path, size, dt) = (p.next()?, p.next()?, p.next()?, p.next().unwrap_or("0"), p.next().unwrap_or(""));
+        let mimes = serde_json::from_str::<serde_json::Value>(dt).map(|v| crate::shared::doc_mimes(&v, crate::shared::mime())).unwrap_or_default();
         let id = linuxapps::sanitize(id);
         (!id.is_empty() && !name.is_empty() && seen.insert(id.clone())).then(|| MacApp {
-            id, name: name.to_string(), path: path.to_string(), icon_size: size.trim().parse().unwrap_or(0),
+            id, name: name.to_string(), path: path.to_string(), icon_size: size.trim().parse().unwrap_or(0), mimes,
         })
     }).collect()
 }
@@ -79,7 +83,9 @@ pub fn exec_arg(s: &str) -> String {
 
 pub fn desktop_entry(a: &MacApp, display_name: &str, icon: Option<&Path>, wsm: &str, instance: &str) -> String {
     let mut e = format!("[Desktop Entry]\nType=Application\nName={display_name}\nComment=macOS app ({instance})\n");
-    e.push_str(&format!("Exec={} -n {} open-app {}\n", exec_arg(wsm), exec_arg(instance), exec_arg(&a.path)));
+    let files = if a.mimes.is_empty() { "" } else { " %F" };
+    e.push_str(&format!("Exec={} -n {} open-app {}{files}\n", exec_arg(wsm), exec_arg(instance), exec_arg(&a.path)));
+    if !a.mimes.is_empty() { e.push_str(&format!("MimeType={};\n", a.mimes.join(";"))); }
     if let Some(i) = icon { e.push_str(&format!("Icon={}\n", i.display())); }
     e.push_str(&format!("StartupWMClass={}\nCategories=macOS;\nKeywords=mac;macOS;\nTerminal=false\nX-WSM-Instance={instance}\nX-WSM-Bundle={}\n", window_class(&a.name), a.id));
     e
@@ -134,13 +140,17 @@ pub fn sync(t: &Target, instance: &str, linux_names: &HashSet<String>) -> Result
             removed += 1;
         }
     }
+    // "Open With" menus read the MIME cache.
+    if wsm_core::hostinfo::which("update-desktop-database").is_some() {
+        let _ = std::process::Command::new("update-desktop-database").arg(&apps_dir).stderr(std::process::Stdio::null()).status();
+    }
     log::info!("mac apps: {} in the Linux launcher ({} icons fetched, {removed} removed) in {:.1}s",
         apps.len(), fetch.len(), t0.elapsed().as_secs_f64());
     Ok(apps)
 }
 
 /// `wsm open-app APP`: a name ("Safari"), bundle id or path, opened in the guest's GUI session.
-pub fn open(name: &str, app: &str) -> Result<i32> {
+pub fn open(name: &str, app: &str, files: &[String]) -> Result<i32> {
     // With Hyprland and no session agent, start one in Linux mode so the app's windows show up.
     if wsm_core::hypr::available() && crate::session::mode_quiet(name, "status").is_err()
         && let Err(e) = crate::session::mode_quiet(name, "linux") {
@@ -149,13 +159,37 @@ pub fn open(name: &str, app: &str) -> Result<i32> {
     crate::ensure_running(name, true)?;
     let (m, key) = crate::target_for(name)?;
     let t = Target { user: &m.user, port: m.ssh_port, key: &key };
-    let how = if app.contains('/') { sq(app) } else if app.contains('.') && !app.contains(' ') { format!("-b {}", sq(app)) } else { format!("-a {}", sq(app)) };
+    let mut how = if app.contains('/') { format!("-a {}", sq(app)) } else if app.contains('.') && !app.contains(' ') { format!("-b {}", sq(app)) } else { format!("-a {}", sq(app)) };
+    if !files.is_empty() {
+        let paths = crate::shared::Paths::load(name);
+        for f in files { how.push(' '); how.push_str(&sq(&guest_path(&t, &paths, f)?)); }
+    }
     let o = wsm_core::ssh::exec(&t, &[linuxapps::gui_open(&how)])?;
     log::info!("open-app '{name}': {app} -> {}", o.status);
     if !o.status.success() {
         anyhow::bail!("macOS could not open {app}: {}", String::from_utf8_lossy(&o.stderr).trim());
     }
     Ok(0)
+}
+
+/// Where macOS sees a Linux file: its place in a shared folder, else a copy in `~/.wsm/from-linux`
+/// (changes made in macOS then stay in the copy) . URLs pass through.
+fn guest_path(t: &Target, paths: &crate::shared::Paths, f: &str) -> Result<String> {
+    if f.contains("://") && !f.starts_with("file://") { return Ok(f.to_string()); }
+    let p = PathBuf::from(f.strip_prefix("file://").unwrap_or(f));
+    let p = std::fs::canonicalize(&p).unwrap_or(p);
+    if let Some(g) = paths.host_to_guest(&p) { return Ok(g); }
+    let data = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
+    let name = p.file_name().context("not a file")?.to_string_lossy().to_string();
+    let mut c = wsm_core::ssh::command(t, None);
+    c.arg(format!("d=\"$HOME/.wsm/from-linux/$(date +%s%N)\" && mkdir -p \"$d\" && cat > \"$d\"/{} && printf %s \"$d\"/{}", sq(&name), sq(&name)));
+    let mut ch = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
+    std::io::Write::write_all(ch.stdin.as_mut().unwrap(), &data)?;
+    drop(ch.stdin.take());
+    let o = ch.wait_with_output()?;
+    anyhow::ensure!(o.status.success(), "copying {} into macOS failed", p.display());
+    log::info!("open-app: {} is outside the shared folders; macOS gets a copy", p.display());
+    Ok(String::from_utf8_lossy(&o.stdout).to_string())
 }
 
 /// `wsm apps`: list or refresh the macOS apps in the Linux launcher (and the Linux stand-ins in macOS).
@@ -204,6 +238,10 @@ mod tests {
         let e = desktop_entry(&a[1], "Activity Monitor", None, "/usr/bin/wsm", "default");
         assert!(e.contains("Exec=\"/usr/bin/wsm\" -n \"default\" open-app \"/System/Applications/Utilities/Activity Monitor.app\"\n"));
         assert!(e.contains("StartupWMClass=wsm.macos.activity-monitor\n") && !e.contains("Icon="));
+        let mut p = a[0].clone();
+        p.mimes = vec!["application/pdf".into()];
+        let e = desktop_entry(&p, "Preview", None, "/usr/bin/wsm", "default");
+        assert!(e.contains("open-app \"/Applications/Safari.app\" %F\n") && e.contains("MimeType=application/pdf;\n"));
     }
 
     #[test]

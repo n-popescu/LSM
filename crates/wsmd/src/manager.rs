@@ -193,6 +193,24 @@ impl Manager {
         Ok(())
     }
 
+    /// `wsm resolution WxH`: the macOS desktop size. VGA profile: the firmware mode, used from the
+    /// next cold boot (a suspended VM resumes at its old size until it is shut down).
+    pub fn set_resolution(&self, name: &str, res: &str) -> Result<Value> {
+        let l = self.lock(name);
+        let _g = acquire(&l, name, "resolution");
+        let (mut m, d) = self.load(name)?;
+        let ok = res.split_once('x').is_some_and(|(w, h)| w.parse::<u32>().is_ok_and(|w| (640..=7680).contains(&w)) && h.parse::<u32>().is_ok_and(|h| (480..=4320).contains(&h)));
+        anyhow::ensure!(ok, "resolution must look like 2560x1440 (640x480 to 7680x4320)");
+        if m.display == res { return Ok(json!({"display": res, "changed": false})); }
+        anyhow::ensure!(provider::running_pid(&d).is_none(), "'{name}' is running; `wsm stop` it first (the size is fixed while macOS runs)");
+        anyhow::ensure!(!(m.gpu && d.state().exists()), "'{name}' is suspended with the old size; `wsm start` then `wsm stop --shutdown` first");
+        info!("resolution '{name}': {} -> {res}", m.display);
+        m.display = res.to_string();
+        self.regen_opencore(&mut m)?;
+        m.save(&d.manifest())?;
+        Ok(json!({"display": res, "changed": true, "suspended": d.state().exists()}))
+    }
+
     pub fn delete(&self, name: &str) -> Result<Value> {
         let l = self.lock(name);
         let _g = acquire(&l, name, "delete");
@@ -224,7 +242,7 @@ impl Manager {
         let state = if pid.is_some() { "running" } else if d.state().exists() { "suspended" } else { "stopped" };
         Ok(json!({
             "name": name, "state": state, "pid": pid, "ssh_ready": ssh_ready, "ssh_port": m.ssh_port,
-            "gpu": m.gpu, "ram_mib": m.ram_mib, "vcpus": m.vcpus,
+            "gpu": m.gpu, "ram_mib": m.ram_mib, "vcpus": m.vcpus, "display": m.display,
             "state_bytes": std::fs::metadata(d.state()).map(|x| x.len()).ok(),
             "disk_bytes": std::fs::metadata(d.disk()).map(|x| x.len()).ok(),
         }))

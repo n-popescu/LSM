@@ -158,6 +158,8 @@ pub struct Client {
     pub workspace: String,
     pub floating: bool,
     pub pid: i64,
+    /// Logical size.
+    pub size: (i32, i32),
 }
 
 pub fn clients() -> Vec<Client> {
@@ -169,6 +171,7 @@ pub fn clients() -> Vec<Client> {
         workspace: c["workspace"]["name"].as_str().unwrap_or_default().to_string(),
         floating: c["floating"].as_bool().unwrap_or(false),
         pid: c["pid"].as_i64().unwrap_or(0),
+        size: (c["size"][0].as_i64().unwrap_or(0) as i32, c["size"][1].as_i64().unwrap_or(0) as i32),
     }).collect()).unwrap_or_default()
 }
 
@@ -200,6 +203,16 @@ pub fn socket2() -> Option<std::path::PathBuf> {
 /// One event line: (`openwindow`, `ADDR,WS,CLASS,TITLE`). Addresses come without `0x`.
 pub fn parse_event(line: &str) -> Option<(&str, &str)> {
     line.split_once(">>")
+}
+
+/// The focused monitor's usable area in layout coordinates (x, y, w, h): bars' reserved space excluded.
+pub fn focused_area() -> Option<(i32, i32, i32, i32)> {
+    let mons = json(&["monitors", "-j"])?;
+    let m = mons.as_array()?.iter().find(|m| m["focused"].as_bool() == Some(true)).or(mons.as_array()?.first())?;
+    let scale = m["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+    let (w, h) = ((m["width"].as_f64()? / scale) as i32, (m["height"].as_f64()? / scale) as i32);
+    let r = |i: usize| m["reserved"][i].as_i64().unwrap_or(0) as i32; // left, top, right, bottom
+    Some((m["x"].as_i64()? as i32 + r(0), m["y"].as_i64()? as i32 + r(1), w - r(0) - r(2), h - r(1) - r(3)))
 }
 
 /// Physical size and refresh rate of the focused monitor.
