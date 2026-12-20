@@ -129,6 +129,18 @@ Later the same day, after the owner ran the root steps (`ignore_msrs`, packages,
   6 vCPUs, cold boot to SSH 29.6 s, doctor shows macOS 26.7.4, the reims-vgpu kext loaded and
   Metal 3 (checklist item 2).
 
+- First `wsm mode macos` on the real machine, three fixes:
+  - Under hyprland.lua a key has **one bind across all submaps**: binding the toggle in `wsm-macos`
+    replaced the plain one, so Super+Ctrl+M did nothing in Linux mode. The agent now sets the
+    current mode's binds on every switch (hyprland.conf keeps the single list).
+  - The desktop layer had no output, so Hyprland put it under the pointer (the 1080p HDMI screen).
+    It now goes on `monitor` from config.toml, else the focused monitor.
+  - reims-vgpu's macOS cursor is a hardware one and never reaches the VNC framebuffer; coherence hid
+    the host's, so there was no cursor. GPU instances pass `--host-cursor` (verified: the cursor
+    shows). Only the arrow, though: macOS's own shapes (I-beam, resize) need QEMU's VNC cursor
+    pseudo-encoding (-239) in `rfb.rs`.
+  - `hide_bar`/`show_bar` are one SIGUSR1 toggle: any extra signal leaves Waybar inverted.
+
 Open:
 - The runtime VM (`provider.rs`) still attaches OpenCore writable on SATA (`snapshot=on`, so each
   QEMU start is clean). A macOS update that restarts inside the same QEMU run may hit the same
