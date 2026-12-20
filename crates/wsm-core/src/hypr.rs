@@ -410,13 +410,22 @@ pub fn focused_area() -> Option<(i32, i32, i32, i32)> {
 /// Physical size and refresh rate of the monitor the guest desktop is for: `monitor` in
 /// config.toml when that output exists, else the focused one.
 pub fn focused_monitor() -> Option<(u32, u32, f64)> {
+    let m = guest_monitor()?;
+    Some((m["width"].as_u64()? as u32, m["height"].as_u64()? as u32, m["refreshRate"].as_f64().unwrap_or(60.0)))
+}
+
+/// Output name (`DP-1`) of the monitor `focused_monitor` describes: where the macOS desktop goes.
+pub fn guest_monitor_name() -> Option<String> {
+    guest_monitor()?["name"].as_str().map(str::to_string)
+}
+
+fn guest_monitor() -> Option<serde_json::Value> {
     let mons = json(&["monitors", "-j"])?;
     let want = crate::config::load().monitor;
     let a = mons.as_array()?;
-    let m = a.iter().find(|m| !want.is_empty() && m["name"].as_str() == Some(want.as_str()))
+    a.iter().find(|m| !want.is_empty() && m["name"].as_str() == Some(want.as_str()))
         .or_else(|| a.iter().find(|m| m["focused"].as_bool() == Some(true)))
-        .or(a.first())?;
-    Some((m["width"].as_u64()? as u32, m["height"].as_u64()? as u32, m["refreshRate"].as_f64().unwrap_or(60.0)))
+        .or(a.first()).cloned()
 }
 
 /// Guest desktop size for a monitor: native up to ~6 MP (3440x1440 ultrawides included); bigger (4K,

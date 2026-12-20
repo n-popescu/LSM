@@ -17,7 +17,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, backend::ObjectId, delegate_noop, Proxy};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
@@ -93,6 +93,10 @@ pub struct State {
     wm: xdg_wm_base::XdgWmBase,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
+    /// Every output and its name (wl_output v4 `name`), to put the desktop layer on the right one.
+    outputs: Vec<(wl_output::WlOutput, String)>,
+    /// The monitor the guest desktop is sized for (`monitor` in config.toml, else the focused one).
+    desktop_output: Option<String>,
     mode: Mode,
     as_window: bool,
     /// Apps mode: Ctrl acts as Command (Ctrl+C copies in macOS apps, as in Linux ones).
@@ -187,7 +191,11 @@ impl State {
                     let role = match (&self.layer_shell, desktop) {
                         (Some(ls), true) if !self.as_window => {
                             // Bottom, not background: above wallpaper daemons, below every window.
-                            let l = ls.get_layer_surface(&surface, None, zwlr_layer_shell_v1::Layer::Bottom, "wsm-macos".into(), qh, h.key);
+                            // On the guest's monitor; without an output the compositor picks one
+                            // (the pointer's), which put a 2560x1440 desktop on a 1080p screen.
+                            let out = self.desktop_output.as_ref()
+                                .and_then(|n| self.outputs.iter().find(|(_, name)| name == n)).map(|(o, _)| o);
+                            let l = ls.get_layer_surface(&surface, out, zwlr_layer_shell_v1::Layer::Bottom, "wsm-macos".into(), qh, h.key);
                             l.set_anchor(zwlr_layer_surface_v1::Anchor::all());
                             l.set_exclusive_zone(-1);
                             l.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
@@ -322,6 +330,12 @@ impl State {
 }
 
 // ---------------------------------------------------------------- Wayland dispatch
+
+impl Dispatch<wl_output::WlOutput, usize> for State {
+    fn event(s: &mut Self, _: &wl_output::WlOutput, e: wl_output::Event, i: &usize, _: &Connection, _: &QueueHandle<Self>) {
+        if let (wl_output::Event::Name { name }, Some(o)) = (e, s.outputs.get_mut(*i)) { o.1 = name; }
+    }
+}
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
@@ -553,6 +567,8 @@ pub fn run(o: Opts) -> Result<()> {
         wm: globals.bind(&qh, 1..=6, ())?,
         layer_shell: globals.bind(&qh, 1..=4, ()).ok(),
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+        outputs: Vec::new(),
+        desktop_output: if o.fake.is_some() { None } else { wsm_core::hypr::guest_monitor_name() },
         mode: o.mode, as_window: o.window, swap_ctrl_cmd: o.swap_ctrl_cmd, exclusive: false,
         pointer: None, keyboard: None,
         wins: HashMap::new(), by_surface: HashMap::new(),
@@ -560,6 +576,13 @@ pub fn run(o: Opts) -> Result<()> {
         ptr_win: None, ptr_xy: (0.0, 0.0), buttons: 0, pressed: Vec::new(), commits: 0, worst_render: Duration::ZERO,
     };
     let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=8, ()).ok();
+    // Outputs announce their names (wl_output v4) right after binding: one roundtrip collects them.
+    for g in globals.contents().clone_list().into_iter().filter(|g| g.interface == "wl_output" && g.version >= 4) {
+        let o = globals.registry().bind::<wl_output::WlOutput, _, _>(g.name, 4, &qh, s.outputs.len());
+        s.outputs.push((o, String::new()));
+    }
+    if !s.outputs.is_empty() { queue.roundtrip(&mut s)?; }
+    log::debug!("outputs: {:?}; desktop on {:?}", s.outputs.iter().map(|o| &o.1).collect::<Vec<_>>(), s.desktop_output);
     let (t0, mut tstat, mut last_updates, mut last_commits, mut dumped) = (Instant::now(), Instant::now(), 0u64, 0u64, false);
     loop {
         queue.dispatch_pending(&mut s)?;
