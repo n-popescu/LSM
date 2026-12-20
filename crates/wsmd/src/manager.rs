@@ -326,6 +326,8 @@ impl Manager {
             self.qmp_wait(&d, 30)?;
             "cold"
         };
+        #[cfg(target_os = "linux")]
+        pin_vcpus(&d, m.vcpus as usize);
         let qemu_up = t0.elapsed().as_secs_f64();
         let mut ssh_s = None;
         if wait == "ssh" {
@@ -623,4 +625,22 @@ pub fn newest_base(home: &std::path::Path, gpu: bool) -> Option<PathBuf> {
         else if all.iter().any(lite) { all.into_iter().filter(lite).collect() } else { all };
     v.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
     v.last().map(|e| e.path())
+}
+
+/// Pin each vCPU thread to its own physical core (both SMT threads), Linux only. Fewer scheduler
+/// migrations and cold caches for the vCPU running WindowServer mean steadier frame times.
+/// `WSM_PIN=0` turns it off; skipped when there are more vCPUs than cores.
+#[cfg(target_os = "linux")]
+fn pin_vcpus(d: &InstanceDirs, vcpus: usize) {
+    if std::env::var("WSM_PIN").as_deref() == Ok("0") { return; }
+    let Some(plan) = hostinfo::vcpu_core_plan(&hostinfo::physical_cores(), vcpus) else { return };
+    let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(5)) else { return };
+    let Ok(cpus) = q.execute("query-cpus-fast", json!({})) else { return };
+    for (cpu, cores) in cpus.as_array().into_iter().flatten().zip(plan) {
+        if let Some(tid) = cpu["thread-id"].as_u64() {
+            let mut c = Command::new("taskset");
+            c.args(["-pc", &cores, &tid.to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            let _ = c.status();
+        }
+    }
 }

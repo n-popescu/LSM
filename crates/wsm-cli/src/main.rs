@@ -98,6 +98,12 @@ enum Cmd {
         #[arg(long)]
         stop: bool,
     },
+    /// Speed up a software-rendered desktop: transparency, motion and animations off, no display
+    /// sleep, Spotlight indexing off (applied automatically by the first `wsm gui start`); --undo reverts
+    Tune {
+        #[arg(long)]
+        undo: bool,
+    },
     /// Clipboard between the host (Wayland) and macOS: push, pull, or sync (two-way, until the VM stops)
     Clip {
         #[arg(value_parser = ["push", "pull", "sync"])]
@@ -386,6 +392,13 @@ fn run() -> Result<i32> {
             use clap::CommandFactory;
             clap_complete::generate(shell, &mut Cli::command(), "wsm", &mut std::io::stdout());
             Ok(0)
+        }
+        Cmd::Tune { undo } => {
+            let script = if undo { include_str!("untune.sh") } else { include_str!("tune.sh") };
+            let rc = pooled_exec(name, vec![script.to_string()], false)?;
+            let marker = InstanceDirs::new(&paths::home()?, name).root.join("tuned");
+            if rc == 0 { if undo { let _ = std::fs::remove_file(marker); } else { std::fs::write(marker, "")?; } }
+            Ok(rc)
         }
         Cmd::Quit => {
             let home = paths::home()?;

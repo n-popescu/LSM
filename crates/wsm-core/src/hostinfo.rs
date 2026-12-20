@@ -125,6 +125,16 @@ pub fn kvm_ignore_msrs() -> Option<bool> {
     std::fs::read_to_string("/sys/module/kvm/parameters/ignore_msrs").ok().map(|s| matches!(s.trim(), "Y" | "1"))
 }
 
+#[cfg(test)]
+mod plan_tests {
+    #[test]
+    fn plan_uses_top_cores_first() {
+        let cores: Vec<String> = (0..8).map(|i| format!("{i},{}", i + 8)).collect();
+        assert_eq!(super::vcpu_core_plan(&cores, 2).unwrap(), vec!["7,15".to_string(), "6,14".to_string()]);
+        assert!(super::vcpu_core_plan(&cores, 9).is_none());
+    }
+}
+
 #[cfg(windows)]
 pub fn gpus() -> Vec<String> {
     run("powershell.exe", &["-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController).Name"])
@@ -302,4 +312,25 @@ pub fn memlock_limit() -> Option<Option<u64>> {
     let l = s.lines().find(|l| l.starts_with("Max locked memory"))?;
     let soft = l.split_whitespace().nth(3)?;
     Some(if soft == "unlimited" { None } else { soft.parse().ok() })
+}
+
+/// Physical cores as their SMT sibling lists (e.g. "3,11"), from sysfs, in core order.
+pub fn physical_cores() -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut cpus: Vec<u32> = std::fs::read_dir("/sys/devices/system/cpu").into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_prefix("cpu").and_then(|n| n.parse().ok())).collect();
+    cpus.sort_unstable();
+    for c in cpus {
+        if let Ok(s) = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list")) {
+            let s = s.trim().to_string();
+            if !seen.contains(&s) { seen.push(s); }
+        }
+    }
+    seen
+}
+
+/// Which cores the vCPUs get: one physical core each, from the highest down, so core 0 (where
+/// most interrupts and housekeeping land) is used last. None when there are more vCPUs than cores.
+pub fn vcpu_core_plan(cores: &[String], vcpus: usize) -> Option<Vec<String>> {
+    (vcpus <= cores.len()).then(|| cores.iter().rev().take(vcpus).cloned().collect())
 }

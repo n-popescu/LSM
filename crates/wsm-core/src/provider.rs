@@ -165,7 +165,13 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     p("-name"); p(&format!("wsm-{}", m.name));
     p("-machine"); p("q35");
     p("-accel"); p(&host_accel(&m.accel));
-    p("-cpu"); p(CPU_MODEL);
+    // Invariant TSC gives macOS a stable, cheap clocksource (smoother timing), but QEMU refuses to
+    // migrate a VM that has it: only for instances that can't be suspended anyway.
+    if m.unsuspendable() && !cfg!(windows) {
+        p("-cpu"); p(&format!("{CPU_MODEL},+invtsc"));
+    } else {
+        p("-cpu"); p(CPU_MODEL);
+    }
     p("-smp"); p(&format!("{n},sockets=1,cores={n},threads=1", n = m.vcpus));
     p("-m"); p(&format!("{}M", m.ram_mib));
     // No S3/S4 for any guest: macOS idle-sleeps a VM nobody is "using", which takes the NIC (and every

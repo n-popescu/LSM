@@ -88,6 +88,7 @@ pub fn start(name: &str, o: Opts) -> Result<i32> {
         std::fs::write(shown_marker(&d), "")?;
     }
     if o.clipboard { start_clip_sync(name, &d); }
+    auto_tune(name, &d);
     let place = if hypr::available() { format!(" on workspace {ws}") } else { String::new() };
     println!("macOS desktop{place} ({mode}) in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(0)
@@ -137,6 +138,7 @@ pub fn apps(name: &str, clipboard: bool) -> Result<i32> {
         std::fs::write(shown_marker(&d), "")?;
     }
     if clipboard { start_clip_sync(name, &d); }
+    auto_tune(name, &d);
     println!("macOS apps as Hyprland windows in {:.1}s (`wsm gui stop` ends it; log: {})",
         t0.elapsed().as_secs_f64(), d.logs().join("coherence.log").display());
     Ok(0)
@@ -200,6 +202,16 @@ pub fn status(name: &str) -> Result<i32> {
     println!("per-app windows: {}", if read_pid(&coherence_pid(&d)).is_some() { "on" } else { "off" });
     println!("clipboard sync: {}", if read_pid(&clip_pid(&d)).is_some() { "on" } else { "off" });
     Ok(0)
+}
+
+/// First desktop use of an instance: apply `wsm tune` once, in the background (needs SSH up).
+/// Skipped when GPU passthrough gives macOS real graphics, or with WSM_NO_TUNE=1.
+fn auto_tune(name: &str, d: &InstanceDirs) {
+    let marker = d.root.join("tuned");
+    if marker.exists() || std::env::var_os("WSM_NO_TUNE").is_some() { return; }
+    if crate::target_for(name).is_ok_and(|(m, _)| !m.passthrough.is_empty()) { return; }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let _ = spawn_detached(Command::new(exe).args(["--name", name, "tune"]));
 }
 
 fn start_clip_sync(name: &str, d: &InstanceDirs) {
