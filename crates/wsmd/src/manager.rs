@@ -112,6 +112,11 @@ impl Manager {
         if !cfg!(windows) && !gpu && m.kind != "lite" && args["ram"].is_null() {
             m.ram_mib = if hostinfo::total_ram_mib().unwrap_or(0) >= 14 * 1024 { 6144 } else { 4096 };
         }
+        // Software rendering scales with vCPUs; keep two physical cores for QEMU's own threads and
+        // the host desktop, so the vCPUs can be pinned (8-core host: 6 vCPUs on cores 2-7).
+        if !cfg!(windows) && !gpu && m.kind != "lite" && args["vcpus"].is_null() {
+            m.vcpus = (hostinfo::physical_core_count().saturating_sub(2) as u32).clamp(2, 8);
+        }
         if let Some(list) = args["passthrough"].as_array() {
             m.passthrough = list.iter().filter_map(|v| v.as_str().map(|s| s.to_lowercase())).collect();
             for a in &m.passthrough {
@@ -627,20 +632,28 @@ pub fn newest_base(home: &std::path::Path, gpu: bool) -> Option<PathBuf> {
     v.last().map(|e| e.path())
 }
 
-/// Pin each vCPU thread to its own physical core (both SMT threads), Linux only. Fewer scheduler
-/// migrations and cold caches for the vCPU running WindowServer mean steadier frame times.
-/// `WSM_PIN=0` turns it off; skipped when there are more vCPUs than cores.
+/// Pin each vCPU thread to its own physical core (both SMT threads) and QEMU's other threads
+/// (main loop: display refresh, VNC, block I/O) to the cores left over. Fewer migrations and no
+/// emulator thread preempting the vCPU that runs WindowServer mean steadier frame times. Linux
+/// only; `WSM_PIN=0` turns it off; skipped unless a core is left over for QEMU and the host.
 #[cfg(target_os = "linux")]
 fn pin_vcpus(d: &InstanceDirs, vcpus: usize) {
     if std::env::var("WSM_PIN").as_deref() == Ok("0") { return; }
-    let Some(plan) = hostinfo::vcpu_core_plan(&hostinfo::physical_cores(), vcpus) else { return };
+    let Some((plan, rest)) = hostinfo::vcpu_core_plan(&hostinfo::physical_cores(), vcpus) else { return };
     let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(5)) else { return };
     let Ok(cpus) = q.execute("query-cpus-fast", json!({})) else { return };
-    for (cpu, cores) in cpus.as_array().into_iter().flatten().zip(plan) {
-        if let Some(tid) = cpu["thread-id"].as_u64() {
-            let mut c = Command::new("taskset");
-            c.args(["-pc", &cores, &tid.to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-            let _ = c.status();
-        }
+    let taskset = |cores: &str, tid: u64| {
+        let mut c = Command::new("taskset");
+        c.args(["-pc", cores, &tid.to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let _ = c.status();
+    };
+    let vcpu_tids: Vec<u64> = cpus.as_array().into_iter().flatten().filter_map(|c| c["thread-id"].as_u64()).collect();
+    for (&tid, cores) in vcpu_tids.iter().zip(&plan) { taskset(cores, tid); }
+    // The vCPUs' process: every other thread of it goes to the leftover cores.
+    let Some(&first) = vcpu_tids.first() else { return };
+    let Some(pid) = std::fs::read_to_string(format!("/proc/{first}/status")).ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Tgid:").and_then(|v| v.trim().parse::<u64>().ok()))) else { return };
+    for t in std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+        if let Ok(tid) = t.file_name().to_string_lossy().parse::<u64>() && !vcpu_tids.contains(&tid) { taskset(&rest, tid); }
     }
 }

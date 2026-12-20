@@ -130,8 +130,12 @@ mod plan_tests {
     #[test]
     fn plan_uses_top_cores_first() {
         let cores: Vec<String> = (0..8).map(|i| format!("{i},{}", i + 8)).collect();
-        assert_eq!(super::vcpu_core_plan(&cores, 2).unwrap(), vec!["7,15".to_string(), "6,14".to_string()]);
-        assert!(super::vcpu_core_plan(&cores, 9).is_none());
+        let (pinned, rest) = super::vcpu_core_plan(&cores, 6).unwrap();
+        assert_eq!(&pinned[..2], &["7,15".to_string(), "6,14".to_string()]);
+        assert_eq!(pinned.len(), 6);
+        assert_eq!(rest, "0,8,1,9");
+        assert!(super::vcpu_core_plan(&cores, 8).is_none());
+        assert!(super::vcpu_core_plan(&cores, 0).is_none());
     }
 }
 
@@ -330,9 +334,22 @@ pub fn physical_cores() -> Vec<String> {
 }
 
 /// Which cores the vCPUs get: one physical core each, from the highest down, so core 0 (where
-/// most interrupts and housekeeping land) is used last. None when there are more vCPUs than cores.
-pub fn vcpu_core_plan(cores: &[String], vcpus: usize) -> Option<Vec<String>> {
-    (vcpus <= cores.len()).then(|| cores.iter().rev().take(vcpus).cloned().collect())
+/// most interrupts and housekeeping land) stays free. Returns (per-vCPU cores, the rest), the rest
+/// being for QEMU's own threads and the host. None unless at least one core is left over: pinning
+/// every core would make QEMU's display and I/O threads fight the vCPUs.
+pub fn vcpu_core_plan(cores: &[String], vcpus: usize) -> Option<(Vec<String>, String)> {
+    if vcpus == 0 || vcpus >= cores.len() { return None; }
+    let pinned = cores.iter().rev().take(vcpus).cloned().collect();
+    let rest = cores[..cores.len() - vcpus].join(",");
+    Some((pinned, rest))
+}
+
+/// Physical cores, counted; logical CPUs when sysfs has no topology.
+pub fn physical_core_count() -> usize {
+    match physical_cores().len() {
+        0 => std::thread::available_parallelism().map_or(4, |n| n.get()),
+        n => n,
+    }
 }
 
 /// Whether this QEMU binary has the packaging/arch/qemu-wsm VNC patch (it then reads
