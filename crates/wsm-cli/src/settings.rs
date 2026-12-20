@@ -188,7 +188,10 @@ fi
 /// autologin, as `wsm gui start` does), and macOS never locks or asks for its password on its own;
 /// locking is Linux's job (hyprlock covers the macOS windows too, and a suspended VM cannot be used).
 pub fn session_script() -> String {
-    r#"if sudo -n true 2>/dev/null && [ -f /etc/kcpassword ]; then
+    // No macOS hibernation: WSM suspends the whole VM instead, and OpenCore's Apple Account patch
+    // answers the VM query with the hibernate counter, which a hibernation would raise above 0.
+    r#"[ "$(pmset -g | awk '/hibernatemode/ {print $2}')" = 0 ] || sudo -n pmset -a hibernatemode 0 2>/dev/null
+if sudo -n true 2>/dev/null && [ -f /etc/kcpassword ]; then
   u=$(id -un); LW=/Library/Preferences/com.apple.loginwindow
   if [ "$(defaults read $LW autoLoginUser 2>/dev/null)" != "$u" ]; then
     sudo -n defaults write $LW autoLoginUser "$u"

@@ -183,8 +183,53 @@ pub fn make_instance_image(template: &Path, out: &Path, vcpus: u32, id: &Identit
     // starts 0.5 s earlier with logging off. Kernel output still reaches the serial log.
     make_image(template, out, vcpus, id, |cfg| {
         no_picker(cfg)?;
+        apple_account_patches(cfg)?;
         set_log_target(cfg, 0)
     })
+}
+
+/// Apple Account sign-in on a VM. macOS that reads `kern.hv_vmm_present` = 1 provisions Apple's
+/// sign-in data (Anisette) through Apple's own VM attestation, which QEMU cannot give, and sign-in
+/// fails ("verification failed", `AKAnisetteError -8008`). Hiding the CPU's hypervisor bit instead
+/// makes XNU run XCPM on the virtual CPU and panic. These two kernel patches swap the sysctl names
+/// `hv_vmm_present` and `hibernatecount` in the kernel's string table, so the VM query reads the
+/// hibernate counter (0: macOS never hibernates here) and the CPU stays a virtual one. The method
+/// and both patterns are reims-vgpu's (docs/windows-apple-account.md, sign-in confirmed on Darwin
+/// 25.4.0); each occurs once in Darwin 25.6.0 too. Kept to Darwin 25 (Tahoe); `Count` 1, so a
+/// kernel without the pattern is left alone.
+pub fn apple_account_patches(cfg: &mut plist::Value) -> Result<()> {
+    const PREFIX: &str = "wsm: Apple Account: ";
+    let patches = cfg
+        .as_dictionary_mut()
+        .and_then(|r| r.get_mut("Kernel"))
+        .and_then(|k| k.as_dictionary_mut())
+        .and_then(|k| k.get_mut("Patch"))
+        .and_then(|p| p.as_array_mut())
+        .context("Kernel/Patch missing in config.plist")?;
+    patches.retain(|p| !p.as_dictionary().and_then(|d| d.get("Comment")).and_then(|c| c.as_string()).is_some_and(|c| c.starts_with(PREFIX)));
+    for (label, find, replace) in [
+        ("hibernatecount answers as hv_vmm_present", &b"hibernatehidready\0hibernatecount\0"[..], &b"hibernatehidready\0hv_vmm_present\0"[..]),
+        ("hv_vmm_present answers as hibernatecount", &b"boot session UUID\0hv_vmm_present\0"[..], &b"boot session UUID\0hibernatecount\0"[..]),
+    ] {
+        anyhow::ensure!(find.len() == replace.len());
+        let mut d = plist::Dictionary::new();
+        d.insert("Arch".into(), "x86_64".into());
+        d.insert("Base".into(), "".into());
+        d.insert("Comment".into(), format!("{PREFIX}{label}").into());
+        d.insert("Count".into(), plist::Value::Integer(1.into()));
+        d.insert("Enabled".into(), true.into());
+        d.insert("Find".into(), plist::Value::Data(find.to_vec()));
+        d.insert("Identifier".into(), "kernel".into());
+        d.insert("Limit".into(), plist::Value::Integer(0.into()));
+        d.insert("Mask".into(), plist::Value::Data(Vec::new()));
+        d.insert("MaxKernel".into(), "25.99.99".into());
+        d.insert("MinKernel".into(), "25.0.0".into());
+        d.insert("Replace".into(), plist::Value::Data(replace.to_vec()));
+        d.insert("ReplaceMask".into(), plist::Value::Data(Vec::new()));
+        d.insert("Skip".into(), plist::Value::Integer(0.into()));
+        patches.push(plist::Value::Dictionary(d));
+    }
+    Ok(())
 }
 
 /// Like `make_instance_image`, then `edit` adjusts the config further (the base builder's
@@ -350,16 +395,6 @@ pub fn repack(src: &Path, dst: &Path, mib: u64) -> Result<()> {
     Ok(())
 }
 
-/// Turns off OpenCore's log file (bit 0x10 of `Misc/Debug/Target`), keeping its other targets: the
-/// instance's OpenCore disk is read-only.
-pub fn no_file_log(cfg: &mut plist::Value) -> Result<()> {
-    let t = cfg.as_dictionary().and_then(|r| r.get("Misc")).and_then(|m| m.as_dictionary())
-        .and_then(|m| m.get("Debug")).and_then(|d| d.as_dictionary()).and_then(|d| d.get("Target"))
-        .and_then(|t| t.as_signed_integer()).unwrap_or(0);
-    if t & 0x10 != 0 { set_log_target(cfg, t & !0x10)?; }
-    Ok(())
-}
-
 /// `Misc/Debug/Target`: where OpenCore writes its log (0 = nowhere).
 pub fn set_log_target(cfg: &mut plist::Value, target: i64) -> Result<()> {
     let d = cfg
@@ -392,6 +427,20 @@ pub fn remove_boot_arg(cfg: &mut plist::Value, word: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn apple_account_patches_once() {
+        let mut cfg = plist::Value::from_reader_xml(&b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Kernel</key><dict><key>Patch</key><array/></dict></dict></plist>"[..]).unwrap();
+        apple_account_patches(&mut cfg).unwrap();
+        apple_account_patches(&mut cfg).unwrap();
+        let p = cfg.as_dictionary().unwrap()["Kernel"].as_dictionary().unwrap()["Patch"].as_array().unwrap();
+        assert_eq!(p.len(), 2, "applied twice, still two entries");
+        let d = p[1].as_dictionary().unwrap();
+        assert_eq!(d["Find"].as_data().unwrap(), b"boot session UUID\0hv_vmm_present\0");
+        assert_eq!(d["Replace"].as_data().unwrap(), b"boot session UUID\0hibernatecount\0");
+        assert_eq!(d["Identifier"].as_string(), Some("kernel"));
+    }
+
     use super::*;
 
     #[test]

@@ -200,7 +200,6 @@ impl Manager {
             debug!("OpenCore for '{}': added {} (reims-vgpu {})", m.name,
                 set.iter().map(|k| k.bundle.as_str()).collect::<Vec<_>>().join(", "), r.commit().unwrap_or_else(|| "?".into()));
         }
-        wsm_core::opencore::edit_config(std::path::Path::new(&m.oc_image), wsm_core::opencore::no_file_log)?;
         if m.kind == "lite" {
             wsm_core::opencore::edit_config(std::path::Path::new(&m.oc_image), |cfg| wsm_core::opencore::set_csr(cfg, 0x67))?;
         }
