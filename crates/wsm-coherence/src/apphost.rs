@@ -209,8 +209,11 @@ struct Win {
     pool: Option<Pool>,
     want: bool,
     size: (u32, u32),
-    /// A frame was captured: later ones wait for the window to change (damage).
-    captured: bool,
+    /// Until then, captures copy at once instead of waiting for the window to change: right
+    /// after it appeared or was resized, when it may have drawn before the capture asked.
+    plain_until: Option<Instant>,
+    /// When the capture under way started, and whether it waits for damage.
+    started: Option<(Instant, bool)>,
 }
 
 struct St {
@@ -236,11 +239,11 @@ impl St {
                 log::debug!("app host: window {id}: output {} not bound yet ({:?})", self.wins[&id].output, self.outputs.values().map(|o| o.1.clone()).collect::<Vec<_>>());
                 continue;
             };
-            log::debug!("app host: capturing window {id}");
             let w = self.wins.get_mut(&id).unwrap();
             w.want = false;
             w.fmt = None;
             w.frame = Some(self.copy.capture_output(0, &o, qh, id));
+            w.started = None;
         }
     }
     fn input(&mut self, m: Msg) {
@@ -284,7 +287,6 @@ impl Dispatch<copy_frame::ZwlrScreencopyFrameV1, u32> for St {
         let Some(w) = s.wins.get_mut(&id) else { f.destroy(); return };
         match e {
             copy_frame::Event::Buffer { format: WEnum::Value(fmt), width, height, stride } => {
-                log::debug!("app host: window {id}: buffer {fmt:?} {width}x{height} stride {stride}");
                 // Formats it can turn into BGRX, BGRX itself first (sway on NVIDIA offers only BGR888).
                 if bytes_per_pixel(fmt).is_some_and(|b| stride >= width * b) && w.fmt.is_none_or(|(f, ..)| rank(fmt) < rank(f)) {
                     w.fmt = Some((fmt, width, height, stride));
@@ -298,7 +300,9 @@ impl Dispatch<copy_frame::ZwlrScreencopyFrameV1, u32> for St {
                     match new_pool(&s.shm, len, qh) { Ok(p) => w.pool = Some(p), Err(e) => { log::warn!("app host: {e:#}"); f.destroy(); w.frame = None; return; } }
                 }
                 let b = w.pool.as_ref().unwrap().pool.create_buffer(0, width as i32, height as i32, stride as i32, fmt, qh, ());
-                if w.captured { f.copy_with_damage(&b); } else { f.copy(&b); }
+                let plain = w.plain_until.is_none_or(|t| Instant::now() < t);
+                if plain { f.copy(&b); } else { f.copy_with_damage(&b); }
+                w.started = Some((Instant::now(), !plain));
                 w.buf = Some(b);
             }
             copy_frame::Event::Ready { .. } => {
@@ -308,7 +312,7 @@ impl Dispatch<copy_frame::ZwlrScreencopyFrameV1, u32> for St {
                 let src = unsafe { std::slice::from_raw_parts(p.ptr, p.len) };
                 let px = to_bgrx(src, fmt, width, height, stride);
                 w.size = (width, height);
-                w.captured = true;
+                if w.plain_until.is_none() { w.plain_until = Some(Instant::now() + Duration::from_secs(1)); }
                 f.destroy();
                 w.frame = None;
                 if let Some(b) = w.buf.take() { b.destroy(); }
@@ -321,7 +325,7 @@ impl Dispatch<copy_frame::ZwlrScreencopyFrameV1, u32> for St {
                 if let Some(b) = w.buf.take() { b.destroy(); }
                 w.want = true;
             }
-            e => log::debug!("app host: window {id}: {e:?}"),
+            _ => {}
         }
     }
 }
@@ -504,8 +508,19 @@ fn wayland_loop(display: &str, hub: Arc<Hub>, cmds: Receiver<Cmd>, wake: OwnedFd
                     }
                 }
                 Cmd::Capture(id) => { if let Some(w) = st.wins.get_mut(&id) { w.want = true; } }
-                Cmd::Size(id, w, h) => { if let Some(x) = st.wins.get_mut(&id) { x.size = (w, h); } }
+                Cmd::Size(id, w, h) => { if let Some(x) = st.wins.get_mut(&id) { x.size = (w, h); x.plain_until = Some(Instant::now() + Duration::from_secs(1)); } }
                 Cmd::Input(m) => st.input(m),
+            }
+        }
+        // A wait for damage that began after the window last drew never ends: a full copy instead.
+        for w in st.wins.values_mut() {
+            if let (Some(f), Some((t, true))) = (&w.frame, w.started) && t.elapsed() > Duration::from_secs(1) {
+                f.destroy();
+                w.frame = None;
+                w.started = None;
+                if let Some(b) = w.buf.take() { b.destroy(); }
+                w.plain_until = Some(Instant::now() + Duration::from_millis(100));
+                w.want = true;
             }
         }
         st.start_captures(&qh);
