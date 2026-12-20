@@ -39,6 +39,28 @@
 - `wsm background always|on-demand|off`.
 - `wsm doctor`: display backend (GTK windows die with the compositor), session agent, config errors.
 
+### Shared system (Linux/Hyprland)
+- Shared folders: the XDG user folders (Desktop, Documents, Downloads, Music, Pictures, Videos) in
+  macOS at `~/Linux`, in Finder's sidebar; the macOS home mounted at `~/wsm/<instance>` and bookmarked
+  in GTK file managers. Paths are translated between the systems.
+- Open With across systems: macOS apps declare their document types as MIME types in their desktop
+  entries (`wsm open-app APP FILES...`); Linux stand-ins declare their file types and URL schemes in
+  macOS and open files through the bridge (in place when shared, copied otherwise).
+- Clipboard: images and files as well as text, event-driven on both sides (`wl-paste --watch`, a
+  pasteboard watcher in macOS).
+- Sound: a USB audio device on PipeWire, PulseAudio or ALSA (`audio` in config.toml), unplugged for
+  suspend and plugged back in on resume.
+- macOS notification banners get their own window in Linux mode, pinned top right without focus.
+- Linux tray icons (StatusNotifierItem and their dbusmenu menus) in a "Linux" menu of the macOS menu
+  bar (experimental; `tray`).
+- macOS follows Linux's dark/light mode, time zone and keyboard layout, optionally the wallpaper
+  (`sync_settings`, `sync_wallpaper`).
+- One login: macOS logs itself in on every instance and never locks or sleeps on its own.
+- `wsm resolution [WxH|auto]`, and a doctor warning when the desktop size doesn't match the monitor.
+- `swap_ctrl_cmd`: Ctrl acts as Command in macOS windows in Linux mode.
+- `wsm doctor`: sound backend, desktop size.
+- Documentation rewritten around the shared session.
+
 ### Instances
 - `wsm snapshot save|list|restore|delete`: qcow2 snapshots of a stopped or suspended instance's
   disks and UEFI variables.

@@ -1,264 +1,202 @@
 <p align="center">
-  <img src="docs/images/social-preview.png" alt="WSM: Windows Subsystem for macOS" width="900">
+  <img src="docs/images/social-preview.png" alt="WSM: macOS next to Linux and Windows" width="900">
 </p>
 
-<h1 align="center">Windows Subsystem for macOS</h1>
+<h1 align="center">WSM: macOS as part of your Linux desktop</h1>
 
 <p align="center">
-  <a href="https://github.com/HemantKArya/WSM/releases">Releases</a> &middot;
-  <a href="#see-it-run">Screenshots</a> &middot;
+  <a href="docs/SESSION.md">The shared session</a> &middot;
+  <a href="docs/LINUX.md">Install on Linux</a> &middot;
+  <a href="docs/HYPRLAND.md">Display &amp; performance</a> &middot;
   <a href="docs/DEPENDENCIES.md">What to download</a> &middot;
   <a href="docs/ROADMAP.md">Roadmap</a> &middot;
-  <a href="RESULTS.md">Measurements</a>
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-WSM is my experimental project to run macOS on Windows the way WSL2 runs Linux: type one command and you are in a
-shell, stop it and the whole VM is saved to a file, run it again and you are back in about two seconds. No installer
-wizard, no VM manager window, nothing added to Windows itself.
+WSM runs macOS Tahoe (x86-64) in a fast, suspendable VM and makes it part of your desktop. On Linux
+with Hyprland, macOS and Linux become one machine: one key switches between your Hyprland desktop
+with macOS apps in it and the macOS desktop with your Linux apps in it. Both systems share apps, files,
+"Open With", the clipboard, sound, notifications, settings and one login.
 
-The second goal is macOS GUI software with a real GPU behind it. The aim is hardware-accelerated graphics through
-Vulkan or Direct3D instead of a software framebuffer. Right now that works through Vulkan only (Metal calls are
-translated by reims-vgpu), and the macOS desktop shows up in one window rather than app by app. Direct3D is not
-done. It is early: v0.1, built and tested on one AMD laptop with an RTX 4050.
+This repository is a Linux-focused fork of [HemantKArya/WSM](https://github.com/HemantKArya/WSM)
+("Windows Subsystem for macOS"). The Windows support from upstream is kept and still builds; see
+[Windows](#windows).
 
-macOS Tahoe 26.3 on x86-64 is as new as Intel macOS gets, so that is what this targets. I don't ship any Apple
-software. You bring your own installer and build a base image from it; the exact download and checksum are in
-[docs/DEPENDENCIES.md](docs/DEPENDENCIES.md).
-
-Acceptance status and every measured number: [RESULTS.md](RESULTS.md). More: [docs/WRITEUP.md](docs/WRITEUP.md) (summary),
-[docs/ROADMAP.md](docs/ROADMAP.md) (known gaps and future work), [docs/AMD-OPENCORE-PATCHES.md](docs/AMD-OPENCORE-PATCHES.md),
-[docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) (downloads and third-party software), [docs/RELEASING.md](docs/RELEASING.md). The installable package (`wsm-setup.zip`) is a release asset, not in the repository.
-
-## See it run
-
-Light base, real session on one AMD 7840HS laptop (`docs/images/terminal-session.txt`, wall times include starting `wsm.exe`):
-
-```
-$ wsm --name demo create
-wsm: generating this instance's OpenCore image
-wsm: generating SSH key and config disk
-created 'demo' (ssh port 59718)
-
-$ wsm --name demo start
-demo in 21.8s (cold)
-
-$ wsm --name demo exec -- sw_vers
-ProductName:		macOS
-ProductVersion:		26.3
-BuildVersion:		25D125
-
-$ wsm --name demo exec --root -- id -u
-0
-
-$ wsm --name demo run --detach -- sleep 600
-261025-130547-234 pid 240 log /Volumes/WSMData/Users/dev/.wsm/jobs/261025-130547-234/log
-
-$ wsm --name demo jobs
-261025-130547-234      running  pid 240    sleep 600
-
-$ wsm --name demo stop        # suspend to a file
-suspended: 2.2s, 1149 MB (migrate 2.2s, drain 0.0s, fsync 0.1s; QEMU exit 0.1s)
-
-$ wsm --name demo start       # resume
-demo in 2.3s (resume)
-
-$ wsm --name demo jobs        # same job, still running
-261025-130547-234      running  pid 240    sleep 600
-
-$ wsm --name demo exec -- true   # warm exec, 10 runs
-82 77 72 73 68 69 88 77 74 73 ms
+```sh
+wsm            # a shell in macOS (resumes the VM in ~2 s if it was suspended)
+wsm mode       # switch the whole desktop between Linux and macOS (or Super+Ctrl+M)
 ```
 
-GPU profile (`wsm create --gpu`, `wsm gui start`): macOS Tahoe 26.3 desktop in a host window, accelerated by reims-vgpu on Vulkan.
-Native 1920x1080 frame from the VM: Terminal reports the paravirtual Metal device (`Apple Paravirtualized Graphics Device, Metal 2`), Safari is browsing normally.
+## What it does on Linux
 
-<p align="center"><img src="docs/images/gpu-desktop.png" alt="WSM GPU profile: macOS Tahoe with Safari and Terminal" width="900"></p>
+| | |
+|---|---|
+| **Two modes, one key** | *Linux mode*: your Hyprland, bar and binds; every macOS window is a Hyprland window. *macOS mode*: the macOS desktop, menu bar and Dock fill the screen; Linux windows float on top, drawn natively by your GPU, so games run at full speed. Super+Ctrl+M switches in a fraction of a second. A "macOS (wsm)" entry in your login manager boots straight into macOS mode. |
+| **One app list** | macOS apps in rofi, wofi, fuzzel and menus, with their icons, and in Waybar's taskbar. Linux apps in Spotlight, Launchpad, Finder and the Dock, running, raising and quitting like Mac apps. |
+| **Same files** | Your Desktop, Documents, Downloads, Music, Pictures and Videos in macOS (`~/Linux`, in Finder's sidebar). The macOS home in your file manager. |
+| **Open With** | Linux files in macOS apps, and macOS files in Linux apps, from the file manager's "Open With". A Linux browser can be macOS's default browser. |
+| **Clipboard** | Text, images and files, both ways. |
+| **Sound** | macOS plays through PipeWire/PulseAudio. |
+| **Notifications, tray** | macOS banners in Linux mode; Linux tray icons in the macOS menu bar (experimental). |
+| **Settings** | macOS follows Linux's dark/light mode, time zone and keyboard layout (and wallpaper, if you want). |
+| **One login** | macOS logs itself in and never locks; hyprlock locks both. |
+| **Fast VM** | Suspend to a file and resume in about 2 s; idle auto-suspend or always-on; snapshots; pinned vCPUs, hugepages, splice-based suspend. |
+| **Diagnostics** | `wsm doctor` checks the host, the VM and the session and says how to fix what's wrong; `wsm logs`; `wsm report`. |
 
-## How it works
+The full tour, settings and honest limits: **[docs/SESSION.md](docs/SESSION.md)**.
 
-```
-wsm.exe  (CLI)  ── owner-only named pipe + JSON RPC ──  wsmd.exe (per-user background service)
-                                                          ├─ QEMU + WHPX (Windows Hypervisor Platform)
-                                                          │   ├─ QMP, serial console, suspend stream:
-                                                          │   │  AF_UNIX socket files in the instance
-                                                          │   │  directory (owner + SYSTEM only)
-                                                          │   └─ SSH: 127.0.0.1:<port> → guest sshd (key only)
-                                                          ├─ SSH connection pool (wsm exec)
-                                                          └─ WebDAV bridge on 127.0.0.1 (wsm mount / wsm share)
-```
+### The limit to know first
 
-- **Hypervisor:** QEMU with WHPX. One QEMU build: aljus7/reims-vgpu v0.3.0's QEMU plus six WSM
-  patches (`src/patches/`), built by `src/build/build-qemu.sh`.
-- **Instant start:** `wsm stop` saves the VM to `state.bin` (2 GiB guest: ~1.5 s) and the next `wsm`
-  resumes it (~2 s to a shell). Guest time is frozen while saved and set from the host on resume.
-  Instances idle for 15 minutes (no shell, exec or file access) are suspended automatically.
-- **Cold boot** (no saved state) reaches SSH in ~24 s (core, 8 vCPU; the very first boot of a new instance adds ~15 s of provisioning). The serial console (`wsm shell --serial`) is a
-  fallback that works without networking; macOS starts third-party boot services late, so it is not
-  faster than SSH.
-- **GPU profile** (`wsm create --gpu`): Apple's paravirtual GPU via reims-vgpu on Vulkan (tested:
-  RTX 4050). The desktop session logs in hidden at boot so `wsm gui start` shows a warm desktop
-  (measured 30-45 fps presented, see limits) in under two seconds once the session is up; `wsm gui stop` hides the window and keeps the session. GPU instances
-  can't be suspended (the device blocks migration); `wsm stop` shuts them down.
-- **Files:** keep projects inside the guest (fast APFS). `wsm cp` copies both ways. `wsm mount`
-  maps the guest home to a drive letter with Windows' own WebDAV client (nothing to install).
-  `wsm share C:\some\folder` makes a Windows folder available in the guest at `~/win/<name>`.
+macOS has drivers only for Apple GPUs and a few AMD Radeon generations. **It cannot use NVIDIA cards
+or QEMU's virtual GPUs**, so on most Linux PCs macOS is drawn by the CPU. Typing, browsing, office
+work, Xcode and most apps are fine; animations, video editing and Metal apps are slow or unavailable.
+Linux apps and games are unaffected: they run natively in both modes. A second, macOS-supported AMD
+card passed through to the VM gives macOS full Metal
+([HYPRLAND.md](docs/HYPRLAND.md#native-graphics-pass-through-a-supported-amd-gpu)).
 
-## Requirements
+## Quick start (Arch Linux)
 
-- Windows 11, x86-64 CPU (AMD or Intel), 16 GB RAM recommended, ~40 GB free disk.
-- Windows features **Virtual Machine Platform** and **Windows Hypervisor Platform** enabled
-  (`wsm doctor` checks; enabling them needs an administrator once).
-- A macOS Tahoe 26.3 installer image (for `wsm base build` / `build-lite`), or a base image built from one.
-  Download it yourself: <https://archive.org/download/mac-os-tahoe-26.3/macOS%20Tahoe%2026.3.iso>
-  (sha256 `6737e096...d567`). WSM does not include it. Every other download, bundled component and
-  build tool, with exact sources, is listed in [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md).
-
-No administrator rights are needed to run wsm.
-
-## Install
-
-The tool ZIP and the macOS base are separate files. Extract `wsm-setup.zip` to a staging folder, then:
-
-```powershell
-.\install.ps1                                   # -> %LOCALAPPDATA%\wsm, adds it to your user PATH
-# or fully portable (nothing outside the folder, no PATH change):
-.\install.ps1 -Root D:\tools\wsm -NoPath
+```sh
+git clone https://github.com/n-popescu/LSM && cd LSM/packaging/arch && makepkg -si
+sudo usermod -aG kvm "$USER"                                  # then log out and back in
+sudo pacman -S --needed wl-clipboard sshfs librsvg qemu-ui-gtk
+wsm doctor                                                    # says what is missing and how to fix it
+wsm base build --iso ~/Downloads/macOS\ Tahoe\ 26.3.iso       # your own base image, 1-2 h unattended
+wsm create                                                    # sized for this machine and monitor
+wsm mode                                                      # the shared session
 ```
 
-A packaged `wsm.exe` uses the folder it is in as its home, so a portable copy is self-contained.
-Then get a base image, either one built elsewhere or built locally:
+Then add `exec-once = wsm session agent` to `hyprland.conf`, and preferably build the patched QEMU
+for full-refresh-rate macOS windows (`/usr/share/wsm/qemu-wsm/build.sh`). Details, the one-time KVM
+setting and the OpenCore templates: [docs/LINUX.md](docs/LINUX.md).
 
-```powershell
-wsm base import D:\images\base-tahoe-26.3-XXXXXXXXXXXX.qcow2   # needs its .sha256 sidecar or --sha256
-wsm base build --iso "D:\images\macOS Tahoe 26.3.iso"          # ~1-2 h, unattended
-wsm create            # instance "default"
-wsm                   # shell
-```
-
-`wsm uninstall --yes` removes the runtime folder, its PATH entry and the per-user GPU preference;
-`--portable` leaves Windows settings alone.
-
-## Linux (Arch) support
-
-WSM also runs on Linux with KVM: same CLI and daemon, distribution QEMU/OVMF, Unix-socket transport,
-sshfs for `wsm mount`. Arch package: `cd packaging/arch && makepkg -si`. The macOS desktop opens on its
-own Hyprland workspace (`wsm gui start`), with a two-way clipboard. It is software-rendered unless a
-macOS-supported AMD GPU is passed through (`wsm create --passthrough`). Setup, differences and tuning:
-[docs/LINUX.md](docs/LINUX.md), [docs/HYPRLAND.md](docs/HYPRLAND.md).
+WSM ships no Apple software. You bring a macOS installer and build your own base from it; the exact
+download and its checksum are in [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md).
 
 ## Commands
+
+All instance commands take `--name N` (default `default`) and `-v`/`-vv` for more output on the
+terminal.
+
+**Use macOS**
 
 | command | does |
 |---|---|
 | `wsm` / `wsm shell [--serial\|--ssh]` | start or resume the instance and attach a shell |
-| `wsm exec [--root] -- cmd args` | run a command; stdin/stdout/stderr streamed, exit code returned; `--root` runs as root (lite base) |
-| `wsm run --detach -- cmd args` / `wsm jobs` / `wsm kill ID` | background job that outlives the SSH session (log in `~/.wsm/jobs/ID/log`) |
-| `wsm start [--cold]` / `wsm stop [--shutdown\|--kill]` | resume or cold boot / suspend (default) |
-| `wsm list`, `wsm status` | |
-| `wsm logs [wsmd\|wsm\|qemu\|serial\|boot\|coherence] [-f] [-l warn] [--since 1h] [-g TEXT]` | read or follow any log; `--list` shows them all |
+| `wsm exec [--root] -- cmd args` | run a command; output streamed, exit code returned |
+| `wsm run --detach -- cmd` / `wsm jobs` / `wsm kill ID` | background job that outlives the SSH session |
 | `wsm cp SRC DST [-r]` | copy; guest paths start with `:` |
-| `wsm mount [W:]` / `wsm unmount [W:]` | guest home as a Windows drive (WebDAV) |
-| `wsm share DIR [--as NAME]` / `wsm unshare NAME` | Windows folder in the guest at `~/win/NAME` |
-| `wsm gui start\|stop\|logout\|status` | desktop window of a GPU instance |
-| `wsm create [--gpu] [--ram MiB] [--vcpus N]` / `wsm delete` | instances (overlays on a read-only base) |
-| `wsm base build\|build-lite\|import\|export\|list` | make or move a base image (`lite-data BASE --extras PACK` rebuilds only a lite base's tools-pack template) |
-| `wsm mode [macos\|linux\|toggle]` | Linux/Hyprland: switch between Linux mode (macOS apps as windows) and macOS mode (the macOS desktop, Linux apps on it and in its Dock); Super+Ctrl+M. See [docs/SESSION.md](docs/SESSION.md) |
-| `wsm apps [sync\|list]` / `wsm open-app APP` | one app list for both systems: macOS apps in Linux launchers (rofi, wofi, fuzzel...), Linux apps in Spotlight/Launchpad/Dock |
-| `wsm background [always\|on-demand\|off]` | keep the VM running in the background, or not |
-| `wsm snapshot [save\|list\|restore\|delete] [NAME]` | disk snapshots of a stopped or suspended instance (disk, data disk and UEFI variables); roll back after a bad update |
-| `wsm doctor [--fix] [--json]` | host, service and running-VM checks with a numbered list of fixes; `--fix` sets the per-user GPU preference for QEMU (Windows) |
-| `wsm report [-o FILE]` | diagnostics bundle for a bug report: doctor output and logs (no keys, no disks, Mac serials redacted) |
+| `wsm mount [DIR]` / `wsm unmount` | the macOS home on the host (Linux: sshfs, default `~/wsm/<instance>`; Windows: a drive letter) |
+| `wsm share DIR [--as NAME]` / `wsm unshare NAME` | a host folder in macOS at `~/win/NAME` |
 
-All instance commands take `--name N` (default `default`) and `-v`/`-vv` for more output on the
-terminal. Only one GPU instance runs at a time. Every process logs to `<home>/logs/` (see
-[docs/LINUX.md](docs/LINUX.md#diagnostics-doctor-logs-report)).
+**Desktop (Linux)**
+
+| command | does |
+|---|---|
+| `wsm mode [macos\|linux\|toggle\|status]` | switch the session between Linux mode and macOS mode (Super+Ctrl+M) |
+| `wsm session agent\|start\|exit\|launcher` | the session agent, the login-manager session, a safe logout, the macOS launcher |
+| `wsm apps [sync\|list]` | the shared app list, both directions |
+| `wsm open-app APP [FILES...]` | open a macOS app, optionally with files or URLs |
+| `wsm clip push\|pull\|sync` | clipboard with macOS (the session runs `sync`) |
+| `wsm gui start\|stop\|apps\|logout\|status` | the macOS desktop on a workspace, or its windows as Hyprland windows, without the session |
+| `wsm linux-window CLASS` / `--stop` | stream one Linux window into macOS |
+| `wsm resolution [WxH\|auto]` | the macOS desktop size (from the next cold boot) |
+| `wsm tune [--undo]` | turn off the macOS effects that cost most without a GPU |
+| `wsm background [always\|on-demand\|off]` | keep the VM running in the background, or not |
+
+**Instances and diagnostics**
+
+| command | does |
+|---|---|
+| `wsm start [--cold]` / `wsm stop [--shutdown\|--kill]` | resume or cold boot / suspend (default) |
+| `wsm create [--ram MiB] [--vcpus N] [--resolution WxH] [--passthrough PCI] [--gpu]` / `wsm delete` | instances (overlays on a read-only base) |
+| `wsm list`, `wsm status` | |
+| `wsm snapshot [save\|list\|restore\|delete] [NAME]` | disk snapshots of a stopped or suspended instance |
+| `wsm base build\|build-lite\|import\|export\|list` | make or move a base image |
+| `wsm doctor [--fix] [--json]` | host, service, VM and session checks, with a numbered list of fixes |
+| `wsm logs [wsmd\|wsm\|qemu\|serial\|boot\|coherence] [-f] [-l warn] [--since 1h] [-g TEXT]` | read or follow any log; `--list` shows them all |
+| `wsm report [-o FILE]` | diagnostics bundle for a bug report (no keys, no disks, Mac serials redacted) |
+| `wsm completions SHELL`, `wsm quit`, `wsm uninstall --yes` | |
+
+## How it works
+
+```
+wsm (CLI) ── owner-only socket/pipe + JSON RPC ── wsmd (per-user service)
+   │                                                ├─ QEMU + KVM (Linux) / WHPX (Windows)
+   │                                                │    QMP, serial console, suspend stream: owner-only sockets
+   │                                                │    SSH: 127.0.0.1:<port> → guest sshd (key only)
+   │                                                ├─ SSH connection pool (wsm exec)
+   │                                                └─ WebDAV on 127.0.0.1 (shared folders)
+   └─ wsm session agent (one per Hyprland session)
+        ├─ Hyprland: binds, submap, window events (hyprctl, socket2)
+        ├─ wsm-coherence: draws the macOS screen as the desktop layer or as one window per macOS window
+        ├─ app bridge on 127.0.0.1 (the guest's stand-in apps, Open With, tray menu)
+        └─ clipboard bridge, shared folders, settings sync
+```
+
+- **Instant start:** `wsm stop` saves the VM to `state.bin` and the next command resumes it in about
+  2 s. The guest clock is frozen while saved and set from the host on resume (and after host sleep).
+  Instances with no shell, command, file access or session are suspended after a while (`wsm background`).
+- **Cold boot** (no saved state) reaches SSH in about 25 s.
+- **The guest reaches the host** only through QEMU's NAT at 10.0.2.2, on loopback services protected
+  by random tokens.
 
 ## Security notes
 
-- The serial console is a passwordless login for the instance owner. It is reachable only through
-  a socket file whose ACL is the owner and SYSTEM; QMP and the suspend stream use the same protection.
+- The serial console is a passwordless login for the instance owner, reachable only through a socket
+  file only the owner can open. QMP and the suspend stream use the same protection.
 - SSH is key-only; the key is generated per instance and readable only by the owner.
-- `wsm mount`/`wsm share` listen on 127.0.0.1 only and serve only paths under a random 128-bit token.
+- Every host service the guest can reach (WebDAV shares, the app bridge, `linux-window`) listens on
+  127.0.0.1 only and answers only under a random 128-bit token. The app bridge can launch only apps
+  from your menus, and the tray endpoints only click entries the tray apps offer.
+- Shared folders are your XDG user folders only, never your home with its dotfiles.
 - The base image contains no user, keys, host keys or machine identity; each instance generates its
-  own at first boot. SIP stays enabled. The base grants remote-login (SSH) sessions full disk access,
-  the documented Sharing option, so `wsm exec` can use ~/Documents, ~/Desktop and network volumes.
+  own at first boot, including the random password used for macOS's automatic login, which never
+  leaves the VM. SIP stays enabled on full bases.
 
-## Building from source (dev workspace)
+## Windows
 
-Everything is portable under `tools\` (MSYS2, rustup, 7-Zip, QEMU build deps); nothing is installed
-system-wide. With `WSM_HOME` pointing at a dev runtime:
+The upstream project runs macOS on Windows 11 the way WSL2 runs Linux: QEMU on the Windows Hypervisor
+Platform, one command to a shell, suspend to a file, and a GPU profile with a paravirtual Apple GPU
+(reims-vgpu on Vulkan, Metal inside macOS) showing the desktop in a window. The shared session above is
+Linux-only.
 
+Requirements: Windows 11 x86-64, **Virtual Machine Platform** and **Windows Hypervisor Platform**
+enabled (`wsm doctor` checks), 16 GB RAM recommended, ~40 GB free disk. No administrator rights are
+needed to run wsm.
+
+```powershell
+.\install.ps1                                   # from the extracted wsm-setup.zip; or -Root D:\wsm -NoPath
+wsm base build --iso "D:\images\macOS Tahoe 26.3.iso"     # or: wsm base import BASE.qcow2
+wsm create            # core instance; wsm create --gpu --ram 4096 for the desktop profile
+wsm                   # shell
+wsm gui start         # GPU instances: the desktop window
 ```
-cargo build --release                        # wsm.exe, wsmd.exe (Rust workspace, crates/)
-cargo clippy --release --all-targets -- -D warnings ; cargo test --release
-src/build/build-qemu.sh SRC_DIR OUT_DIR       # QEMU + reims-vgpu with the patches (MSYS2 bash)
-tests/p3_generic.py                           # two fresh instances, identities, export/import
-tests/p6_acceptance.py INSTANCE               # timing/dev/resource suite (drives wsm.exe only)
-tests/p6_gpu.py GPU_INSTANCE --anim BIN       # Metal readback, first-session stall, fps, drag
-tests/p6_stability.py INSTANCE [--gpu]        # 10 cycles + 1 h idle / 30 min GUI
-tests/p7_package.ps1 -Base BASE.qcow2         # package, portable install, use, uninstall
+
+<p align="center"><img src="docs/images/gpu-desktop.png" alt="WSM GPU profile on Windows: macOS Tahoe with Safari and Terminal" width="800"></p>
+
+Measured on one AMD 7840HS / RTX 4050 laptop (upstream v0.1, [RESULTS.md](RESULTS.md)): resume to a
+shell 2.0-2.7 s, suspend 1.7-2.7 s, warm `wsm exec true` 57-117 ms, cold boot to SSH 24-37 s; GPU
+profile animation 30-45 fps presented. GPU instances cannot be suspended. Two kinds of base exist: a
+**lite** base (`wsm base build-lite`, 8 minutes, 1 GB, headless, no sudo: use `wsm exec --root`) and a
+**full** base (`wsm base build`, 1-2 hours, 17.9 GB, needed for any desktop). More:
+[docs/WRITEUP.md](docs/WRITEUP.md), [docs/AMD-OPENCORE-PATCHES.md](docs/AMD-OPENCORE-PATCHES.md),
+[docs/RESULTS-summary.md](docs/RESULTS-summary.md), [docs/RELEASING.md](docs/RELEASING.md).
+
+## Building from source
+
+```sh
+cargo build --release                           # wsm, wsmd, wsm-coherence (Rust workspace, crates/)
+cargo clippy --all-targets -- -D warnings && cargo test
+cargo run --release -p wsm-core --example suspend_smoke -- tcg   # QEMU suspend/resume without macOS
 ```
 
-## v0.1 profiles, numbers and limits
+CI runs the Linux build, tests, clippy and the QEMU smoke test, an Arch `makepkg`, and the Windows
+build. Windows packaging and the QEMU/reims-vgpu build are described in
+[docs/RELEASING.md](docs/RELEASING.md) and `src/build/`.
 
-One base image, two profiles. Both are qcow2 overlays on the same read-only base, so a second
-instance costs only its overlay (fresh core ~0.2 GB + 2 GB saved state; fresh GPU ~0.7 GB, ~5 GB after the first GUI login).
+## Credits
 
-| | core (`wsm create`) | gpu (`wsm create --gpu --ram 4096`) |
-|---|---|---|
-| what | headless terminal, CPU only | same base, paravirtual GPU, desktop window |
-| boot | cold 24-37 s to SSH | cold 24 s to SSH, desktop session 15 s later |
-| stop | suspend 1.7-2.7 s, resume 2.0-2.7 s, same session | clean shutdown ~9 s, next start is cold |
-| exec | warm `wsm exec true` 57-117 ms | n/a |
-| graphics | none | Metal readback pass, 200 submits 1.4 ms each, 30 s animation 30-45 fps presented |
-
-Measured on one AMD 7840HS/RTX 4050 laptop (single runs, see RESULTS.md round 4). Base: 17.9 GB.
-
-Named limits:
-- GPU instances cannot be suspended: they cold boot every time.
-- The very first GUI login on a new GPU instance takes ~2-3 minutes; later boots ~15 s.
-- Presented frame rate is 30-45 fps in the animation test, not 60. Window dragging is uneven (~12 Hz). Not tuned in v0.1.
-- WebDAV (`wsm mount`) inherits Windows' own 50 MB per-file limit.
-- macOS Tahoe 26.x is the last macOS for Intel; the base cannot go newer.
-- The packaged reims DLL is the 7bdb4ec0 build; the newer d9024afc build made every GPU submit ~200 ms and is not used.
-- Not run in v0.1: 1 h idle, 20-cycle suspend A/B, 30 min GUI, Intel CPU hosts, Finder drag, two-GPU-instance behaviour.
-
-## Two bases: light core and full gpu
-
-| | core base (lite) | gpu base (full) |
-|---|---|---|
-| built by | `wsm base build-lite --iso <iso> [--extras pack.tgz]` (about 8 minutes, no macOS install) | `wsm base build --iso <iso>` (about 1-2 hours) |
-| size | 1.0 GB + 2 MB data-disk template (base file is read-only) | 17.9 GB |
-| used by | `wsm create` (default when a lite base is present) | `wsm create --gpu` |
-| RAM | 4 GB default, 3 GB works, 2 GB does not boot | 2 GB core / 4 GB gpu |
-| suspend/resume | yes, saved state ~1.0 GB, resume to SSH 2.3 s | core yes (2.0 GB state); gpu no |
-| GPU / GUI | no | yes |
-| cold boot to SSH | 21-28 s | 24-37 s |
-
-One `wsm-setup.zip` serves both bases (wsm.exe, wsmd.exe, QEMU runtime with patches 01-06, OpenCore templates; no Apple
-content). Bases are separate files: `wsm base import <base>.qcow2` (a lite base brings its `-data.qcow2` template and
-checksums along). A lite instance keeps its user, host key and home on a per-instance data disk (a copy-on-write overlay of the
-data-disk template next to the base). `wsm base export` and `import` carry the data template and its checksum.
-The lite base file is already compressed qcow2: recompressing with zstd saved only 1.4 %, so it ships as is.
-
-Disk footprint (one AMD laptop, this workspace): lite base 1.0 GB + 2 MB template; a lite instance with Command Line Tools,
-Homebrew and two formulae 8.2 GB data disk + 1.0 GB saved state (a bare lite instance is a few MB + 1.0 GB state);
-full base 17.9 GB; core instance 2.2 GB (overlay + 2.0 GB state); gpu instance 0.7 GB fresh, 5.3 GB after the first GUI login.
-
-Lite limits: no GPU/GUI; SIP is relaxed in the lite instance's OpenCore image; BaseSystem has no `zsh`, `shasum`, `top`
-or `uptime`; the tools pack supplies `readlink diff patch cmp install du gzip bzip2 file stat base64 sftp-server`,
-the `xcrun`/`xcode-select` shims, `libffi` (Homebrew's Ruby needs it) and the boot-time wiring script
-(`/usr/local/libexec/wsm-lite-local.sh`, source in `sources/lite/local.sh`). The serial console does not log in (use SSH).
-`wsm stop --shutdown` waits 60 s before it force-stops the guest.
-- **No sudo.** BaseSystem's `sudo` cannot run (`getgrouplist` needs a membership service BaseSystem does not ship, so even
-  `id` prints "failed to retrieve group list"). Use `wsm exec --root -- cmd`: root over SSH, key-only (same instance key).
-- **Background processes.** sshd kills the session's process group on disconnect, so `nohup cmd &` dies. Use
-  `wsm run --detach -- cmd` (own process group, output in `~/.wsm/jobs/ID/log`), `wsm jobs`, `wsm kill ID`. Jobs survive the
-  SSH session and suspend/resume (the whole VM is frozen and restored); they do not survive a shutdown or cold boot.
-- **Developer tools.** Unpack the Command Line Tools onto the data disk once (4.8 GB; `pkgutil --expand-full` of the three
-  CLTools pkgs, `ditto` the payload's `Library/Developer` to `/Volumes/WSMData/Library/Developer`; about 2.5 minutes after a
-  900 MB `wsm cp`). At every boot `wsm-lite-local.sh` links the CLT tools into `/usr/bin` (git, clang, make, ld, ...), points
-  `xcode-select` at them and sets Homebrew's temp dir to the data disk.
-- **Homebrew.** `git clone https://github.com/Homebrew/brew /usr/local/Homebrew`, `ln -s ../Homebrew/bin/brew /usr/local/bin/brew`
-  (`/usr/local` is its own APFS volume owned by the user). Measured: `brew install hello` (source build) 3 min 00 s,
-  `brew install jq` (bottle plus oniguruma) 13 s. Intel macOS is Tier 3 for Homebrew: no new bottles, some formulae build from source.
+Upstream WSM by [HemantKArya](https://github.com/HemantKArya/WSM). Built on QEMU, OpenCore (acidanthera), AMD_Vanilla, OVMF and
+reims-vgpu; ideas from OSX-KVM, Docker-OSX and quickemu. Full list with sources:
+[docs/DEPENDENCIES.md](docs/DEPENDENCIES.md).

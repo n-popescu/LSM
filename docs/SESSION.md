@@ -1,166 +1,361 @@
-# Two desktops in one session: Linux mode and macOS mode
+# One machine, two systems: the shared session
 
-One Hyprland session, two ways to use it, one key to switch:
+This is the part of WSM that makes macOS and Linux feel like one computer. You run Hyprland as
+usual, macOS runs in a VM next to it, and you switch between two ways of using the machine with one
+key:
 
 | | Linux mode | macOS mode |
 |---|---|---|
-| Desktop | your Hyprland (bar, wallpaper, tiling, binds) | the macOS desktop: menu bar, Dock, Finder, full screen |
-| The other system's apps | each macOS window is its own Hyprland window | each Linux window floats on the macOS desktop |
+| Desktop | your Hyprland: bar, wallpaper, tiling, binds | the macOS desktop: menu bar, Dock, Finder, full screen |
+| The other system's apps | each macOS window is a Hyprland window | each Linux window floats on the macOS desktop |
 | Super key | your Hyprland binds | Command, for macOS (your binds are off) |
-| App launcher | yours | the launcher key opens macOS's Apps/Launchpad |
-| App launchers | yours lists macOS apps too | Spotlight, Launchpad/Apps list Linux apps too |
+| App launcher | yours (rofi, wofi, fuzzel...), with macOS apps in it | Spotlight, Launchpad/Apps, with Linux apps in them |
 | Taskbar / Dock | Waybar shows macOS windows with their icons | the Dock shows running Linux apps |
+
+Whichever mode you are in, the two systems share apps, files, "Open With", the clipboard, sound,
+notifications, appearance, the time zone, the keyboard layout and one login.
 
 ```sh
 wsm mode            # toggle (also: wsm mode macos / linux / status)
 ```
 
-The toggle key is **Super+Ctrl+M** in both modes. Switching takes a fraction of a second: the VM keeps
-running, and only how its screen is shown changes.
+The toggle key is **Super+Ctrl+M** in both modes. Switching takes a fraction of a second, because
+the VM keeps running and only the way its screen is shown changes.
+
+Contents: [Setup](#setup) · [The two modes](#the-two-modes) · [Apps](#apps-one-list-for-both-systems)
+· [Files](#files) · [Open With](#open-with-across-systems) · [Clipboard](#clipboard) ·
+[Sound](#sound) · [Notifications](#notifications) · [Tray icons](#tray-icons) ·
+[Appearance and settings](#appearance-time-zone-keyboard) · [Login and lock](#one-login-one-lock) ·
+[Screen size](#screen-size) · [Keys](#keys) · [Background](#keep-the-vm-running-or-not) ·
+[config.toml](#configtoml) · [Limits](#limits) · [Troubleshooting](#troubleshooting)
 
 ## Setup
 
+You need a **full base** (`wsm base build --iso ...`) and an instance (`wsm create`). See
+[LINUX.md](LINUX.md) for installing WSM on Arch.
+
 ```sh
-sudo pacman -S --needed wl-clipboard librsvg        # clipboard; SVG app icons for the macOS Dock
-wsm doctor                                          # Desktop section: display, session agent
+sudo pacman -S --needed wl-clipboard sshfs librsvg     # clipboard, macOS home in Linux, SVG app icons
+wsm doctor                                             # the Desktop section checks all of this
 ```
 
-Optional but recommended: build the patched QEMU (`/usr/share/wsm/qemu-wsm/build.sh`, see
-[HYPRLAND.md](HYPRLAND.md)). Both modes draw macOS through wsm's own viewer over QEMU's VNC socket,
-which stock QEMU caps at about 33 fps; the patched build follows your monitor's refresh rate. With it,
-`display = "auto"` (the default) uses the viewer, so the VM no longer depends on the compositor.
+**Strongly recommended:** build the patched QEMU (`/usr/share/wsm/qemu-wsm/build.sh`, details in
+[HYPRLAND.md](HYPRLAND.md#frame-rate-the-patched-qemu)). Both modes draw macOS through wsm's own
+viewer over QEMU's VNC socket. Stock QEMU caps that at about 33 fps, while the patched build follows
+your monitor's refresh rate. With it, `display = "auto"` (the default) uses the viewer, so the VM no
+longer depends on the compositor and survives logging out of Hyprland.
 
-To have the agent ready as soon as Hyprland starts, add to `~/.config/hypr/hyprland.conf`:
+To have everything ready as soon as Hyprland starts, add this to `~/.config/hypr/hyprland.conf`:
 
 ```
 exec-once = wsm session agent
 ```
 
-Otherwise the first `wsm mode` starts it.
+Otherwise the first `wsm mode` (or the first macOS app you open from a launcher) starts it. The agent
+does its setup once per start, in the background: it logs macOS in, shares the folders, syncs both app
+lists and applies your settings. Nothing waits for it.
 
 ### The "macOS (wsm)" login session
 
 The package installs `/usr/share/wayland-sessions/wsm-macos.desktop`. Pick **macOS (wsm)** in your
-login manager (SDDM, GDM, greetd/tuigreet, ly) to boot straight into macOS mode: it runs your normal
-Hyprland config, starts the agent in macOS mode, and when you log out it suspends the VM
-(`on_exit = "suspend"`; or `keep`, `shutdown`). You can still switch to Linux mode with the toggle key.
+login manager (SDDM, GDM, greetd/tuigreet, ly) to boot straight into macOS mode. It runs your normal
+Hyprland config and starts the agent in macOS mode. When you log out, it suspends the VM
+(`on_exit = "suspend"`; the alternatives are `keep` and `shutdown`). The toggle key still takes you
+to Linux mode whenever you want.
 
-To log out safely from either session: `wsm session exit` (it suspends a VM whose screen is a GTK
-window first, because that window, and with it the VM, dies with the compositor).
+To log out safely from either session, run `wsm session exit`. If the VM's screen is a GTK window, it
+suspends the VM first, because that window, and the VM with it, dies with the compositor.
 
-## What macOS mode does
+## The two modes
+
+### macOS mode
 
 - **The macOS screen becomes the desktop.** wsm-coherence puts it on the compositor's bottom layer
   (wlr-layer-shell), under every window, scaled to the monitor. Clicking it gives macOS the keyboard;
   clicking a Linux window gives it back.
-- **Hyprland goes to a workspace named `macOS`** and runs your `hide_bar` command (default: toggle
-  Waybar with SIGUSR1). Your binds are replaced by a small submap: the toggle key, the launcher key,
-  and Super+Ctrl+drag to move (left button) or resize (right button) Linux windows. Every other Super
-  shortcut reaches macOS as Command.
-- **Linux windows float on top.** A Linux app started in macOS mode opens floating and centred. They
-  are drawn by Hyprland on your GPU at full speed, so a game runs exactly as it does in Linux mode
+- **Hyprland switches to a workspace named `macOS`** and runs your `hide_bar` command (by default
+  this toggles Waybar with SIGUSR1). Your binds are replaced by a small submap: the toggle key, the
+  launcher key, and Super+Ctrl+drag to move (left button) or resize (right button) Linux windows.
+  Every other Super shortcut reaches macOS as Command.
+- **Linux windows float on top.** A Linux app started in macOS mode opens floating and centred.
+  Hyprland draws it on your GPU at full speed, so a game runs exactly as it does in Linux mode
   (fullscreen covers everything, as usual).
-- **Linux apps are macOS apps.** Each application in your menus (its `.desktop` file) gets a
-  stand-in in the guest's `~/Applications/Linux`, with its name and icon, and a "Linux" folder appears
-  in the Dock next to the Trash. In macOS:
-  - opening a stand-in launches the Linux app, or raises it if it is running;
-  - a running Linux app shows as running in the Dock; Dock clicks and Cmd-Tab raise its window
-    (a window on another workspace is brought to the `macOS` workspace);
-  - quitting it from the Dock or with Cmd-Q closes its Linux windows (the app asks about unsaved work);
-  - windows with no `.desktop` file (a Steam game, a script) get a stand-in named after the window,
-    with the Steam icon for Steam games.
-- **Back to Linux mode** puts things back: the bar, your binds, the workspace you were on, and every
-  window macOS mode moved returns to its workspace (tiled again if it was). Windows opened in macOS
-  mode join that workspace.
+- **Linux apps behave like macOS apps.** They are in the Dock, Spotlight, Launchpad/Apps and Cmd-Tab
+  (see [Apps](#apps-one-list-for-both-systems)).
 
-The stand-ins are built once with `osacompile` (a minute or so for a hundred apps, in the background
-after the first switch) and rebuilt only when an app's name or icon changes. Uninstalled apps lose
-theirs.
+### Linux mode
 
-## One app list for both systems
+- **Each macOS window is its own Hyprland window**, labelled `wsm.macos.<app>` (Safari is
+  `wsm.macos.safari`), and the macOS menu bar is a window of its own. Tile, float and move them
+  between workspaces like any Linux app.
+- Window positions come from macOS (polled every 50 ms over SSH); pixels come from QEMU's VNC socket.
+  Each window shows only its own part of the macOS screen. Menus and popups appear inside the window
+  that owns them. Clicking a window raises the macOS app underneath it. Closing one sends Cmd+W.
+- macOS decides window sizes, so float them rather than tiling them:
 
-Whichever mode you are in, the launcher you are looking at lists the apps of both systems:
+  ```ini
+  windowrulev2 = float, class:^(wsm\.macos\.)
+  windowrulev2 = noborder, class:^(wsm\.macos\.)
+  ```
 
-- **In Linux**, every macOS app (in `/Applications`, `/System/Applications`, their `Utilities` and
-  `~/Applications`) has a desktop entry, `~/.local/share/applications/wsm-macos-<bundle id>.desktop`,
-  with its real icon. Rofi, wofi, fuzzel, tofi, anyrun, walker, nwg-drawer and desktop menus pick them
-  up like any app. Choosing one runs `wsm open-app`, which resumes the VM if needed and opens the app.
-  In Linux mode its windows become Hyprland windows whose class matches the entry
-  (`wsm.macos.<app>`), so Waybar's taskbar, `hyprctl clients` and window switchers show the macOS app's
-  name and icon.
-- **In macOS**, every Linux app has a stand-in in `~/Applications/Linux`, so Spotlight (Cmd+Space),
-  Launchpad / the Apps view, Finder and the Dock's "Linux" folder all find it.
-- When both systems have an app of the same name, they are told apart: "Firefox (macOS)" in Linux,
-  "Firefox (Linux)" in macOS.
+**Switching back to Linux mode** restores everything: the bar, your binds, the workspace you were on.
+Every window that macOS mode moved returns to its own workspace, tiled again if it was tiled. Windows
+opened in macOS mode join the workspace you return to.
 
-Both lists are refreshed each time the session agent starts (in the background, only what changed),
-or on demand:
+## Apps: one list for both systems
+
+Whichever launcher you are looking at lists the apps of both systems.
+
+**macOS apps in Linux.** Every macOS app (in `/Applications`, `/System/Applications`, their
+`Utilities` folders and `~/Applications`) gets a desktop entry with its real icon, in
+`~/.local/share/applications/wsm-macos-<bundle id>.desktop`. Rofi, wofi, fuzzel, tofi, anyrun,
+walker, nwg-drawer and desktop menus pick them up like any app. Choosing one runs `wsm open-app`, which
+resumes the VM if needed and opens the app. In Linux mode, the app's windows become Hyprland windows
+whose class matches the entry, so Waybar's taskbar, `hyprctl clients` and window switchers show the
+macOS app's name and icon.
+
+**Linux apps in macOS.** Every application in your Linux menus (each `.desktop` file) gets a stand-in
+app in the guest's `~/Applications/Linux`, with its name and icon. A "Linux" folder appears in the Dock
+next to the Trash. In macOS:
+- Spotlight (Cmd+Space), Launchpad / the Apps view and Finder find them;
+- opening a stand-in launches the Linux app, or raises it if it is already running;
+- a running Linux app shows as running in the Dock, and Dock clicks and Cmd-Tab raise its window (a
+  window on another workspace is brought to the `macOS` workspace);
+- quitting it from the Dock or with Cmd-Q closes its Linux windows (the app asks about unsaved work);
+- windows with no `.desktop` file (a Steam game, a script's window) get a stand-in named after the
+  window, with the Steam icon for Steam games.
+
+When both systems have an app with the same name, they are told apart: "Firefox (macOS)" in Linux,
+"Firefox (Linux)" in macOS.
+
+Both lists refresh each time the agent starts. Only what changed is redone, so after the first time
+it takes seconds. To refresh or use them by hand:
 
 ```sh
-wsm apps            # refresh both directions now
-wsm apps list       # the macOS apps your Linux launchers see
-wsm open-app Safari # by name, bundle id (com.apple.Safari) or path
+wsm apps                       # refresh both directions now
+wsm apps list                  # the macOS apps your Linux launchers see
+wsm open-app Safari            # by name, bundle id (com.apple.Safari) or path
+wsm open-app Preview ~/Documents/report.pdf
 ```
 
-## Settings
+The stand-ins are built with `osacompile` (a minute or so for a hundred apps, the first time) and
+rebuilt only when an app's name, icon or file types change. Stand-ins of uninstalled apps are removed.
 
-`~/.config/wsm/config.toml` (every key optional):
+## Files
+
+Your files are the same files on both sides, not copies:
+
+| | where | how |
+|---|---|---|
+| Linux folders in macOS | `~/Linux/Desktop`, `Documents`, `Downloads`, `Music`, `Pictures`, `Videos` in macOS, with `~/Linux` in Finder's sidebar | WebDAV served by wsmd on the host's loopback, mounted by macOS |
+| macOS home in Linux | `~/wsm/<instance>` (`~/wsm/default`), bookmarked as "macOS" in Nautilus, Thunar, Nemo and the GTK file chooser | sshfs |
+
+The Linux folders are your XDG user folders (`~/.config/user-dirs.dirs`, so localised names such as
+`~/Téléchargements` work). They appear in macOS under their English names. Only these folders are
+shared, never your whole home: dotfiles (SSH keys, browser profiles, tokens) stay out of the VM.
+
+Save work in a shared folder and both systems see it instantly. The macOS home mount needs `sshfs` and
+is removed when the agent stops. `share_folders = false` turns all of this off. `wsm share DIR` shares
+any other folder by hand (at `~/win/<name>` in macOS), and `wsm mount` mounts the macOS home without the
+agent.
+
+## Open With, across systems
+
+**Linux files in macOS apps.** Each macOS app's desktop entry lists the file types the app declares
+(its `CFBundleDocumentTypes`, translated to MIME types), so Nautilus, Thunar, Dolphin and `xdg-open`
+offer "Open With → Preview", "Pages", "Pixelmator" and so on. A file in a shared folder opens in place,
+so saving in macOS saves the Linux file. A file anywhere else is copied into macOS first
+(`~/.wsm/from-linux`), and then changes stay in that copy. To make a macOS app the default for a type:
+`xdg-mime default wsm-macos-com.apple.Preview.desktop application/pdf`.
+
+**macOS files in Linux apps.** Each stand-in declares the file types of its Linux app (from its
+`MimeType=` line), so Finder's "Open With" offers "GIMP", "VLC", "LibreOffice" and so on. Linux apps
+are registered as alternate handlers, so they never take over a default from a Mac app; you choose them
+in "Open With" or "Get Info → Open with". Files in `~/Linux/...` open in place. A file elsewhere in the
+macOS home opens through the sshfs mount, and anything else (a mounted DMG, `/tmp`) is copied to
+`~/.cache/wsm/from-macos/` first.
+
+**Links.** Linux apps that handle `x-scheme-handler/https` (Firefox, Chromium...) also declare those
+URL schemes. You can therefore pick a Linux browser as macOS's default browser (System Settings →
+Desktop & Dock → Default web browser), and links clicked in macOS then open in it.
+
+## Clipboard
+
+Copy on one side, paste on the other. Text, images and files all work:
+
+- **Text** both ways.
+- **Images** (a screenshot, an image copied in a browser or an image editor) both ways, as PNG.
+- **Files** copied in Finder paste into Nautilus/Thunar, and the other way round, when they are in
+  the shared folders (or, from Linux, in the macOS home mount). Files elsewhere paste as their paths in
+  text.
+
+It runs as `wsm clip sync`, which the agent and `wsm gui start` start, and it is event-driven on both
+sides: `wl-paste --watch` on Linux and a pasteboard watcher in macOS. Nothing is polled over SSH, so an
+idle clipboard costs nothing. It needs `wl-clipboard` and a logged-in macOS desktop session (which the
+agent makes sure of).
+
+## Sound
+
+macOS plays through your Linux sound server: PipeWire, PulseAudio or ALSA, whichever is running
+(`audio = "auto"`). The VM gets a USB audio device, which macOS supports natively, so there is nothing
+to install in macOS. Volume, output device and per-app volume are controlled on Linux as usual
+(pavucontrol and Waybar's pulseaudio module show "QEMU"). The device is unplugged for a moment while
+the VM is suspended and plugged back in on resume. `audio = "off"` removes it.
+
+## Notifications
+
+- **macOS notifications in Linux mode** appear as their own small windows, pinned to every workspace
+  in the top-right corner, without taking focus. Click one to act on it in macOS.
+- **Linux notifications in macOS mode**: mako, dunst or swaync draw on the overlay layer, above the
+  macOS desktop, so they show as usual.
+
+## Tray icons
+
+- **Linux tray icons in macOS** (experimental): the icons in Waybar's tray (Steam, Discord,
+  nm-applet, anything using StatusNotifierItem) appear in macOS's menu bar under one "Linux" menu,
+  with one submenu per icon. "Open" is the icon's click, and their own menus are there too. The list
+  refreshes every few seconds. It needs a tray host on Linux (Waybar's `tray` module, or any
+  StatusNotifierWatcher). `tray = false` turns it off.
+- **macOS menu bar extras in Linux mode** need nothing: they are part of the macOS menu bar, which
+  Linux mode shows as its own window.
+
+## Appearance, time zone, keyboard
+
+With `sync_settings = true` (the default), macOS follows Linux each time the agent starts and each
+time you switch to macOS mode. Only what differs is changed.
+
+| | from Linux | in macOS |
+|---|---|---|
+| Dark or light | `gsettings` `color-scheme` (what GTK/libadwaita apps and portals use), else the GTK theme name | Appearance |
+| Time zone | `/etc/localtime` | Date & Time |
+| Keyboard layout | Hyprland's `input:kb_layout`/`kb_variant`, else `localectl` | Input source (French, German, Swiss, US International...; unknown layouts are logged and left alone) |
+| Wallpaper (opt-in) | hyprpaper or swww | Desktop picture (`sync_wallpaper = true`) |
+
+The first change of appearance or wallpaper makes macOS ask once whether wsm may control "System
+Events". Allow it. Keyboard layouts that cannot be switched live are applied at the next macOS login.
+
+## One login, one lock
+
+- **macOS logs itself in** with the instance's own random password, which is generated at first
+  boot and never leaves the VM. You never see a macOS login window: logging in to Linux is enough.
+- **macOS never locks itself**, sleeps its display or starts a screen saver. Locking is Linux's job:
+  hyprlock covers macOS too (in either mode), and a suspended VM cannot be used at all.
+- **Host sleep**: when the PC wakes up, wsmd notices the clock jump and sets macOS's clock again.
+
+## Screen size
+
+macOS draws the desktop at a fixed size chosen at boot. By default it matches your monitor; panels
+above about 6 megapixels (4K, 5120x1440) get exactly half in each direction, which scales a crisp
+2:1 and halves the CPU cost. After changing monitors:
+
+```sh
+wsm resolution            # current size, and what the focused monitor wants
+wsm resolution auto       # match the focused monitor (from the next cold boot)
+wsm resolution 2560x1440
+```
+
+`wsm doctor` warns when they differ. A suspended VM keeps its old size until it is shut down
+(`wsm stop --shutdown`). Rounded corners, borders and shadows of macOS windows in Linux mode come from
+your Hyprland decoration settings, like any other window.
+
+## Keys
+
+| key | where | does |
+|---|---|---|
+| Super+Ctrl+M | both modes | switch modes (`toggle_key`) |
+| Super+A | macOS mode | macOS's Apps/Launchpad (`launcher_key`) |
+| Super+Ctrl+drag | macOS mode | move (left button) or resize (right button) a Linux window |
+| Super+... | macOS mode | Command+... in macOS |
+| Super+... | Linux mode | your Hyprland binds; in a focused macOS window, Super is still Command |
+
+`swap_ctrl_cmd = true` makes Ctrl act as Command in macOS windows in Linux mode, so Ctrl+C, Ctrl+V,
+Ctrl+S, Ctrl+Z and so on work in macOS apps the way they do in Linux apps. Command then sits on Ctrl.
+macOS mode is not affected.
+
+**`launcher_key = "SUPER, A"` takes Command+A (Select All) away from macOS.** If you want Select All
+back, use another key, for example `"SUPER, SPACE"` (Spotlight's own key) or `"SUPER ALT, A"`.
+
+## Keep the VM running or not
+
+```sh
+wsm background              # show
+wsm background always       # resume at login and never idle-suspend: switching is always instant
+wsm background on-demand    # start when used, suspend after the idle time (default)
+wsm background off          # suspend a minute after nothing uses it
+```
+
+`always` enables the `wsmd` user service so it starts at login. While a session agent runs, the VM is
+in use, so it is never idle-suspended, whatever the setting.
+
+## config.toml
+
+`~/.config/wsm/config.toml`. Every key is optional; these are the defaults:
 
 ```toml
-display = "auto"          # auto | gtk | viewer
-background = "on-demand"  # see below
+display = "auto"          # auto | gtk | viewer: how the macOS screen reaches the host
+background = "on-demand"  # on-demand | always | off
+audio = "auto"            # auto | pipewire | pa | alsa | off
 
 [session]
 instance = "default"      # the VM the session uses
-start_mode = "linux"      # mode the agent starts in (the login session always starts in macOS mode)
+start_mode = "linux"      # mode `wsm session agent` starts in (the login session always starts in macOS mode)
 toggle_key = "SUPER CTRL, M"
 launcher_key = "SUPER, A"
 on_exit = "suspend"       # login session, on logout: suspend | keep | shutdown
 hide_bar = "pkill -USR1 -x waybar"
 show_bar = "pkill -USR1 -x waybar"
-dock_apps = true          # Linux apps in the macOS Dock
+dock_apps = true          # the shared app list (Dock folder, stand-ins, macOS apps in Linux launchers)
+share_folders = true      # Linux folders in macOS ~/Linux; macOS home at ~/wsm/<instance>
+sync_settings = true      # appearance, time zone and keyboard layout follow Linux
+sync_wallpaper = false    # the Linux wallpaper on the macOS desktop too
+tray = true               # Linux tray icons in the macOS menu bar
+swap_ctrl_cmd = false     # Linux mode: Ctrl works as Command in macOS windows
 ```
 
-Keys use Hyprland's bind syntax (`MODS, key`). **`launcher_key = "SUPER, A"` takes Command+A
-(Select All) away from macOS**, because macOS sees Super as Command. If you want Select All back, use
-another key, for example `"SUPER, SPACE"` (Spotlight's own key) or `"SUPER ALT, A"`.
+Keys use Hyprland's bind syntax (`MODS, key`). Changes apply the next time the agent starts
+(`wsm mode` after logging out and in, or `pkill -f "wsm session agent"`).
 
-## Background: keep the VM running or not
+## Limits
 
-```sh
-wsm background              # show
-wsm background always       # resume at login and never idle-suspend: switching is always instant
-wsm background on-demand    # start when used, suspend after the instance's idle time (default)
-wsm background off          # suspend a minute after nothing uses it (no shell, command or session)
-```
-
-`always` enables the `wsmd` user service so it starts at login. While a session agent runs, the VM is
-in use, so it is never idle-suspended in any mode.
-
-## Limits (honest)
-
-- **macOS itself has no GPU.** There is no macOS driver for NVIDIA (or any recent) GPUs. The macOS
-  desktop and macOS apps are rendered in software on the CPU, the same as in `wsm gui`. Linux apps
-  and games on top of it are not affected: they run natively.
+- **macOS has no GPU here.** macOS has no driver for NVIDIA cards or for QEMU's virtual GPUs, so the
+  macOS desktop and macOS apps are drawn by the CPU. Typing, browsing, office work and Xcode are
+  fine; heavy animations, video editing and Metal apps are not. Linux apps and games are unaffected:
+  they run natively on your GPU in both modes. (A second, macOS-supported AMD card changes this; see
+  [HYPRLAND.md](HYPRLAND.md#native-graphics-pass-through-a-supported-amd-gpu).)
 - **Linux windows keep their own title bars**, and their menus stay inside them. The macOS menu bar
   shows the stand-in's name, not the Linux app's menus.
-- **Tray icons** (Waybar's tray, StatusNotifierItem) are not mirrored into the macOS menu bar.
 - **Stacking**: Linux windows are always above the macOS desktop and its windows. A macOS window
-  cannot be placed in front of a Linux window. Move the Linux window, or switch with Cmd-Tab.
-- **Spotlight** needs indexing, which costs CPU for a while after the first boot (older versions of
-  `wsm tune` turned it off; the session turns it back on for the system volume).
-- **Quitting a stand-in closes the app**, including when macOS shuts down or logs out.
-- The launcher key opens `Apps` (macOS Tahoe) or `Launchpad` and gives macOS the keyboard.
+  cannot sit in front of a Linux window, so move the Linux window or use Cmd-Tab.
+- **Files outside the shared folders** are copied, not shared, when opened or pasted across systems.
+- **Tray menus** are text only (no icons inside menus), and they refresh every few seconds, not
+  instantly.
+- **Keyboard layouts** without a macOS equivalent in wsm's table are left for you to set in macOS.
+- **Spotlight** needs indexing, which costs CPU for a while after the first boot.
+- **Quitting a stand-in closes the Linux app**, including when macOS shuts down or logs out.
+- **Tested here**: the Linux side of all of the above (Hyprland events, the bridge, D-Bus tray
+  reading, MIME translation, path mapping, the clipboard watcher logic, sound through suspend and
+  resume). The macOS-side scripts (osacompile, PlistBuddy, JXA, sfltool) are syntax-checked but need
+  a real macOS guest to prove. If something does not work, `wsm logs wsm -g session` says which step
+  failed.
 
 ## Troubleshooting
 
+Start with `wsm doctor` (Desktop section), then `wsm logs wsm -g session`.
+
 | Symptom | Look at |
 |---|---|
-| `wsm mode` hangs or fails | `wsm logs wsm -g session`; `wsm doctor` (Desktop) |
+| `wsm mode` hangs or fails | `wsm logs wsm -g session`; `wsm doctor` |
 | Desktop black or frozen | `wsm logs coherence`; is the VM running (`wsm status`)? |
 | Dock has no Linux apps | `wsm logs wsm -g "linux apps"` (SSH must work: `wsm exec true`) |
 | Launcher has no macOS apps | `wsm apps`, then `wsm logs wsm -g "mac apps"` |
+| No "Open With" entries for macOS apps | `update-desktop-database ~/.local/share/applications` (from `desktop-file-utils`) |
+| `~/Linux` is empty in macOS | `wsm logs wsm -g "shared folders"`; in macOS: `mount \| grep Linux` |
+| No macOS bookmark in the file manager | install `sshfs`; `wsm logs wsm -g "shared folders"` |
+| Clipboard images or files don't cross | `wsm logs wsm -g clipboard`; `wl-paste --list-types` on Linux |
+| No sound from macOS | `wsm doctor` (Desktop → sound); `pactl list short sinks`; the VM must have been started after setting `audio` |
+| Appearance doesn't follow | allow wsm to control "System Events" in macOS (System Settings → Privacy & Security → Automation) |
+| No "Linux" menu in the macOS menu bar | is Waybar's `tray` module on? `busctl --user tree org.kde.StatusNotifierWatcher` |
 | Spotlight misses Linux apps | `mdutil -s /` in macOS: indexing must be enabled |
 | Stand-in does nothing | in macOS: `cat ~/.wsm/bridge`, then `curl http://10.0.2.2:PORT/TOKEN/alive/firefox` |
 | Super shortcuts go to Hyprland in macOS mode | another `submap` in your config? `hyprctl submap` |
-| VM gone after logging out | display is GTK: set `display = "viewer"` or use `wsm session exit` |
+| VM gone after logging out | display is GTK: set `display = "viewer"` (with the patched QEMU) or use `wsm session exit` |

@@ -1,6 +1,6 @@
 # What you download separately, and what WSM is built from
 
-The release `wsm-setup.zip` contains the WSM programs and a QEMU runtime. It contains **no Apple software**.
+The Windows release `wsm-setup.zip` contains the WSM programs and a QEMU runtime. It contains **no Apple software**.
 You supply the macOS installer yourself; everything else below is either bundled in the zip or only needed to build from source.
 
 ## 1. You must download: the macOS installer (base image source)
@@ -39,6 +39,24 @@ From the ISO, `wsm base build-lite --iso "macOS Tahoe 26.3.iso"` (about 8 min, 1
 Rust toolchain via rustup (https://rustup.rs), MSYS2 (https://www.msys2.org; ucrt64 clang/gcc, make, meson for QEMU),
 PowerShell 7 (https://github.com/PowerShell/PowerShell), Python 3 with `uv` (https://docs.astral.sh/uv/) for the helper scripts.
 
+## 4b. Linux hosts
+
+The Arch package uses the distribution's software; nothing is bundled.
+
+| package | needed for |
+|---|---|
+| `qemu-system-x86`, `qemu-img`, `edk2-ovmf`, `openssh` | always (installed by the package) |
+| OpenCore templates from the WSM release ZIP | booting macOS (`/usr/share/wsm/firmware/`) |
+| `hyprland` | the shared session and desktop placement |
+| `wl-clipboard` | clipboard |
+| `sshfs` | `wsm mount` and the macOS home in the file manager |
+| `librsvg` | SVG icons of Linux apps in macOS |
+| `desktop-file-utils` | macOS apps in "Open With" menus |
+| `qemu-ui-gtk` | `display = "gtk"` |
+| PipeWire, PulseAudio or ALSA | macOS sound |
+| `7zip` | `wsm base build` / `build-lite` |
+| QEMU build dependencies (`base-devel meson ninja python glib2 pixman gtk3 libepoxy libslirp`) | the optional patched QEMU (`packaging/arch/qemu-wsm/build.sh`) |
+
 ## 5. Studied as references (not shipped)
 
 OSX-KVM (https://github.com/kholia/OSX-KVM), Docker-OSX (https://github.com/sickcodes/Docker-OSX), quickemu
@@ -46,4 +64,5 @@ OSX-KVM (https://github.com/kholia/OSX-KVM), Docker-OSX (https://github.com/sick
 Nouradawy/reims-vgpu, bisaalz007/reims-vgpu-windows. Thanks to their authors.
 
 ## Host requirements
-Windows 11 x86-64 (AMD or Intel), Virtual Machine Platform + Windows Hypervisor Platform enabled, 16 GB RAM recommended, 40 GB free disk.
+- Linux: x86-64 CPU (AMD or Intel) with KVM, QEMU 9.1 or newer, 16 GB RAM recommended, 40 GB free disk; Hyprland for the desktop session.
+- Windows: Windows 11 x86-64 (AMD or Intel), Virtual Machine Platform + Windows Hypervisor Platform enabled, 16 GB RAM recommended, 40 GB free disk.
