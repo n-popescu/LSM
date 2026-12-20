@@ -37,17 +37,17 @@ pub struct Manager {
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct StateMeta {
-    disk_len: u64,
-    disk_mtime_ns: u128,
-    ram_mib: u32,
-    vcpus: u32,
-    gpu: bool,
-    saved_unix: u64,
-    bytes: u64,
+pub(crate) struct StateMeta {
+    pub(crate) disk_len: u64,
+    pub(crate) disk_mtime_ns: u128,
+    pub(crate) ram_mib: u32,
+    pub(crate) vcpus: u32,
+    pub(crate) gpu: bool,
+    pub(crate) saved_unix: u64,
+    pub(crate) bytes: u64,
 }
 
-fn mtime_ns(p: &std::path::Path) -> u128 {
+pub(crate) fn mtime_ns(p: &std::path::Path) -> u128 {
     std::fs::metadata(p)
         .and_then(|m| m.modified())
         .ok()
@@ -62,13 +62,13 @@ impl Manager {
         Manager { home, rt, locks: Default::default(), activity: Default::default(), hubs: Default::default(), ssh_ready: Default::default(), pool: Default::default(), gpu_start: Default::default(), mounts: Default::default() }
     }
 
-    fn lock(&self, name: &str) -> Arc<Mutex<()>> {
+    pub(crate) fn lock(&self, name: &str) -> Arc<Mutex<()>> {
         self.locks.lock().unwrap().entry(name.to_string()).or_default().clone()
     }
 
     fn dirs(&self, name: &str) -> InstanceDirs { InstanceDirs::new(&self.home, name) }
 
-    fn load(&self, name: &str) -> Result<(Manifest, InstanceDirs)> {
+    pub(crate) fn load(&self, name: &str) -> Result<(Manifest, InstanceDirs)> {
         let d = self.dirs(name);
         let m = Manifest::load(&d.manifest()).with_context(|| format!("instance '{name}' does not exist (wsm create)"))?;
         Ok((m, d))
@@ -256,7 +256,7 @@ impl Manager {
         stale.is_empty()
     }
 
-    fn drop_state(&self, d: &InstanceDirs) {
+    pub(crate) fn drop_state(&self, d: &InstanceDirs) {
         let _ = std::fs::remove_file(d.state());
         let _ = std::fs::remove_file(d.state_meta());
     }
@@ -704,8 +704,23 @@ impl Manager {
         use wsm_core::health;
         let mut prev: HashMap<String, health::Sample> = HashMap::new();
         let mut reported: HashMap<String, (Vec<String>, Instant)> = HashMap::new();
+        let mut clocks = (Instant::now(), SystemTime::now());
         loop {
             std::thread::sleep(Duration::from_secs(15));
+            // The monotonic clock stops while the host sleeps; the wall clock doesn't. A gap means the
+            // host was suspended (or its clock was stepped): running guests' clocks are now behind.
+            let now_clocks = (Instant::now(), SystemTime::now());
+            let gap = clock_gap(clocks, now_clocks);
+            clocks = now_clocks;
+            if gap.abs() >= 30.0 {
+                info!("host clock jumped {gap:+.0}s against the monotonic clock (host sleep or clock change); resyncing running guests");
+                for n in self.list() {
+                    if let Ok((m, d)) = self.load(&n) && provider::running_pid(&d).is_some() {
+                        self.pool.invalidate(&n);
+                        sync_clock_when_ready(&m, &d);
+                    }
+                }
+            }
             for n in self.list() {
                 let Ok((_, d)) = self.load(&n) else { continue };
                 let Some(pid) = provider::running_pid(&d) else { prev.remove(&n); reported.remove(&n); continue };
@@ -778,6 +793,14 @@ impl Manager {
     }
 }
 
+/// Seconds the wall clock moved beyond the monotonic clock between two readings.
+#[cfg(target_os = "linux")]
+fn clock_gap(a: (Instant, SystemTime), b: (Instant, SystemTime)) -> f64 {
+    let mono = b.0.duration_since(a.0).as_secs_f64();
+    let wall = match b.1.duration_since(a.1) { Ok(d) => d.as_secs_f64(), Err(e) => -e.duration().as_secs_f64() };
+    wall - mono
+}
+
 /// Guest time stands still while suspended (partition time and TSC are restored as saved), so after a
 /// resume the guest clock is behind by the suspend duration. Set it from the host once SSH answers,
 /// the way a Mac re-reads its RTC on wake. Runs in the background so `wsm start --no-wait` stays fast.
@@ -796,7 +819,7 @@ fn sync_clock_when_ready(m: &Manifest, d: &InstanceDirs) {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|x| x.as_secs()).unwrap_or(0);
         let cmd = format!("sudo -n /bin/date -u \"$(/bin/date -u -r {now} +%m%d%H%M%Y.%S)\" >/dev/null");
         match ssh::exec(&t, &[cmd]) {
-            Ok(o) if o.status.success() => debug!("clock sync: guest clock set {:.1}s after resume", start.elapsed().as_secs_f64()),
+            Ok(o) if o.status.success() => info!("clock sync: guest clock set {:.1}s after the request", start.elapsed().as_secs_f64()),
             Ok(o) => warn!("clock sync failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
             Err(e) => warn!("clock sync failed: {e:#}"),
         }
@@ -861,11 +884,25 @@ fn tail_file(p: &std::path::Path, n: usize) -> String {
 
 /// Take an instance's operation lock, logging when another operation holds it (a `wsm start` queued
 /// behind a slow suspend looks like a hang otherwise).
-fn acquire<'a>(l: &'a Mutex<()>, name: &str, op: &str) -> std::sync::MutexGuard<'a, ()> {
+pub(crate) fn acquire<'a>(l: &'a Mutex<()>, name: &str, op: &str) -> std::sync::MutexGuard<'a, ()> {
     if let Ok(g) = l.try_lock() { return g; }
     info!("{op} '{name}': waiting for another operation on this instance to finish");
     let t = timed!(5_000, "{op} '{name}': waiting for the instance lock");
     let g = l.lock().unwrap_or_else(|p| p.into_inner());
     drop(t);
     g
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_host_sleep_as_clock_gap() {
+        let (i, t) = (Instant::now(), SystemTime::now());
+        let later = i + Duration::from_secs(15);
+        assert!(clock_gap((i, t), (later, t + Duration::from_secs(15))).abs() < 0.001, "no gap when both clocks advance");
+        assert!((clock_gap((i, t), (later, t + Duration::from_secs(615))) - 600.0).abs() < 0.001, "10 min of host sleep");
+        assert!((clock_gap((i, t), (later, t - Duration::from_secs(45))) + 60.0).abs() < 0.001, "clock stepped back");
+    }
 }

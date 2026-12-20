@@ -167,6 +167,14 @@ enum Cmd {
         passthrough: Vec<String>,
     },
     Delete,
+    /// Disk snapshots of a stopped or suspended instance: save, list, restore, delete
+    /// (`wsm snapshot save before-update`, `wsm snapshot restore before-update`)
+    Snapshot {
+        #[arg(value_parser = ["save", "list", "restore", "delete"], default_value = "list")]
+        action: String,
+        /// Snapshot name (default for save: the current date and time)
+        tag: Option<String>,
+    },
     /// Check the host, runtime, service and running VMs, and say how to fix what's wrong
     Doctor {
         /// Apply the fixes that need no root (Windows: the per-user GPU preference)
@@ -398,6 +406,7 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         Cmd::Delete => { rpc("delete", name, json!({}))?; Ok(0) }
+        Cmd::Snapshot { action, tag } => snapshot(name, &action, tag),
         Cmd::Doctor { fix, json } => doctor::run(fix, json),
         Cmd::Cp { src, dst, recursive } => {
             ensure_running(name, true)?;
@@ -759,4 +768,29 @@ fn print_suspend(r: &serde_json::Value) {
             r["quit_s"].as_f64().unwrap_or(0.0)
         );
     }
+}
+
+fn snapshot(name: &str, action: &str, tag: Option<String>) -> Result<i32> {
+    let tag = match (action, tag) {
+        (_, Some(t)) => t,
+        ("save", None) => wsm_core::logging::timestamp(std::time::SystemTime::now())[..19].replace(':', "-"),
+        ("list", None) => String::new(),
+        (_, None) => bail!("which snapshot? (wsm snapshot list)"),
+    };
+    let r = rpc("snapshot", name, json!({"action": action, "tag": tag}))?;
+    match action {
+        "list" => {
+            let list = r.as_array().cloned().unwrap_or_default();
+            if list.is_empty() { println!("no snapshots of '{name}' (wsm snapshot save [NAME])"); }
+            for s in list {
+                let t = s["unix"].as_u64().unwrap_or(0);
+                let when = wsm_core::logging::timestamp(std::time::UNIX_EPOCH + Duration::from_secs(t));
+                println!("{:<32} {} UTC", s["tag"].as_str().unwrap_or_default(), when[..19].replace('T', " "));
+            }
+        }
+        "save" => println!("saved snapshot '{tag}'{}", if r["kept_state"].as_bool() == Some(true) { " (the suspended state is kept)" } else { "" }),
+        "restore" => println!("restored '{tag}'{}", if r["dropped_state"].as_bool() == Some(true) { "; the suspended state was discarded, next start is a cold boot" } else { "" }),
+        _ => println!("deleted snapshot '{tag}'"),
+    }
+    Ok(0)
 }

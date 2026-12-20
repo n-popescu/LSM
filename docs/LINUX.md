@@ -103,6 +103,27 @@ OVMF, the accelerator, QMP and the migration stream before a 1-18 GB base is inv
   `packaging/arch/qemu-wsm/build.sh` builds a patched `qemu-system-x86_64` into wsm's runtime
   directory; see [HYPRLAND.md](HYPRLAND.md#macos-apps-as-hyprland-windows-wsm-gui-apps).
 
+## Snapshots
+
+Before an update or an experiment, stop or suspend the instance and take a snapshot:
+
+```sh
+wsm stop                           # suspend (or: wsm stop --shutdown)
+wsm snapshot save before-update    # no name: the current date and time
+wsm snapshot list
+wsm snapshot restore before-update # rewinds the disk; a saved suspend state is discarded
+wsm snapshot delete before-update
+```
+
+Snapshots are internal to the instance's own qcow2 overlay (and the data disk of a lite instance),
+plus a copy of the UEFI variables; the base image is never touched. They cost only the blocks that
+change afterwards. A suspended instance stays suspended across `save`; `restore` makes the next start a
+cold boot, because the saved memory no longer matches the disk.
+
+**Host sleep.** While the PC sleeps, a running macOS guest's clock stops. The service notices the
+jump (wall clock against the monotonic clock, checked every 15 s) and sets the guest clock again over
+SSH, as it does after `wsm start` resumes a suspended instance.
+
 ## Diagnostics: doctor, logs, report
 
 **`wsm doctor`** checks everything that decides whether macOS runs and how well, grouped by area:
@@ -111,7 +132,9 @@ host (CPU frequency governor, hugepages, free memory, CPU pressure), virtualizat
 drive, IOMMU, VFIO), storage (free space; btrfs copy-on-write, tmpfs or network filesystems),
 tools, the wsm service, and recent warnings and errors in the logs. For each **running** VM it
 also checks whether QMP answers quickly, whether the vCPUs are pinned, which refresh rate QEMU got,
-whether SSH answers, and takes a one-second health sample. Each check is `ok`, `info`, `warn` or
+whether SSH answers, and takes a one-second health sample. For each **stopped** VM it runs
+`qemu-img check` on its disks, so corruption after a host crash or a full disk shows up before macOS
+meets it. Each check is `ok`, `info`, `warn` or
 `FAIL`. The report ends with a numbered list of what to fix and how. `--json` gives the same data for
 scripts. The exit code is 1 when anything fails.
 

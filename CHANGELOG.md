@@ -23,7 +23,13 @@
 - A patched QEMU build (`packaging/arch/qemu-wsm`) lifts the ~33 fps VNC cap for per-app windows
   (measured 33 -> 142-167 fps).
 
+### Instances
+- `wsm snapshot save|list|restore|delete`: qcow2 snapshots of a stopped or suspended instance's
+  disks and UEFI variables.
+- The guest clock is set again after the host wakes from sleep (or its clock is stepped).
+
 ### Diagnostics
+- `wsm doctor` runs `qemu-img check` on stopped instances' disks.
 - Logging in every process (`<home>/logs/`), with slow-operation warnings, a stuck-request
   watchdog, per-VM health sampling (vCPU wait, main-thread saturation, swap, PSI), QEMU exit status,
   guest panic detection, and panic backtraces.

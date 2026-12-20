@@ -2,6 +2,7 @@
 mod dav;
 mod manager;
 mod serial;
+mod snapshot;
 mod ssh_pool;
 
 use anyhow::Result;
@@ -89,6 +90,7 @@ fn dispatch(mgr: &Arc<Manager>, req: Request, s: Stream, mut w: Stream) -> Resul
         "suspend" => mgr.suspend(n, &mut prog),
         "shutdown" => mgr.shutdown(n, &mut prog),
         "kill" => mgr.kill(n),
+        "snapshot" => mgr.snapshot(n, a["action"].as_str().unwrap_or("list"), a["tag"].as_str().unwrap_or_default()),
         "mount" => mgr.mount(n),
         "share" => mgr.share(a["folder"].as_str().unwrap_or_default()),
         "gui" => mgr.gui(n, a["action"].as_str().unwrap_or("start")),

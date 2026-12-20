@@ -375,6 +375,29 @@ fn fs_check(r: &mut Report, home: &Path) {
     }
 }
 
+/// `qemu-img check` of a stopped instance's overlays: corruption after a host crash or a full disk
+/// shows up here before macOS trips over it. Leaked clusters are harmless (wasted space).
+fn disk_check(r: &mut Report, n: &str, d: &paths::InstanceDirs, rt: &Runtime) {
+    for disk in [d.disk(), d.data_disk()] {
+        if !disk.exists() { continue; }
+        let label = format!("'{n}' {}", disk.file_name().unwrap_or_default().to_string_lossy());
+        let Ok(o) = wsm_core::ssh::hidden(&mut std::process::Command::new(rt.qemu_img()))
+            .args(["check", "--output=json", "-U"]).arg(&disk).output() else { continue };
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+        let (bad, leaks, errs) = (v["corruptions"].as_u64().unwrap_or(0), v["leaks"].as_u64().unwrap_or(0), v["check-errors"].as_u64().unwrap_or(0));
+        let repair = |what: &str| format!("with the instance stopped: cp {0} {0}.bak; qemu-img check -r {what} {0}", disk.display());
+        if bad > 0 || errs > 0 || (v.is_null() && !o.status.success()) {
+            let why = if v.is_null() { String::from_utf8_lossy(&o.stderr).trim().to_string() } else { format!("{bad} corruptions, {errs} check errors") };
+            r.fail(label, format!("qcow2 check failed: {why}"), repair("all"));
+        } else if leaks > 0 {
+            r.info(label, format!("{leaks} leaked clusters (harmless, wasted space; `qemu-img check -r leaks {}` reclaims it)", disk.display()));
+        } else {
+            let frag = v["fragmented-clusters"].as_u64().zip(v["allocated-clusters"].as_u64()).filter(|(_, a)| *a > 0).map(|(f, a)| f * 100 / a);
+            r.ok(label, format!("qcow2 consistent{}", frag.map(|p| format!(", {p}% fragmented")).unwrap_or_default()));
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------ live system
 
 fn daemon_checks(r: &mut Report, home: &Path) {
@@ -428,7 +451,7 @@ fn shorten(l: &str) -> String {
     s
 }
 
-fn instance_checks(r: &mut Report, home: &Path, _rt: &Runtime) {
+fn instance_checks(r: &mut Report, home: &Path, rt: &Runtime) {
     let names: Vec<String> = std::fs::read_dir(home.join("instances")).into_iter().flatten().flatten()
         .filter(|e| e.path().join("manifest.toml").exists()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let bases = std::fs::read_dir(paths::bases_dir(home)).into_iter().flatten().flatten()
@@ -469,6 +492,7 @@ fn instance_checks(r: &mut Report, home: &Path, _rt: &Runtime) {
             }
             if let Some(pid) = pid { running_checks(r, &n, &m, &d, pid); }
         }
+        if pid.is_none() { disk_check(r, &n, &d, rt); }
         let serial = std::fs::read_to_string(d.logs().join("serial.log")).unwrap_or_default();
         if let Some(l) = serial.lines().rev().find(|l| l.contains("panic(cpu")) {
             r.warn(format!("'{n}' guest"), format!("macOS kernel panic in the last boot's console log: {}", l.trim().chars().take(160).collect::<String>()),
