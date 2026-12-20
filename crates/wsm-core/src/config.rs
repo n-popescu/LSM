@@ -65,6 +65,9 @@ pub struct Session {
     /// macOS mode: each Linux window gets a macOS window (title bar, minimise, zoom, close,
     /// Mission Control) that it follows (`wsmbridge proxies`).
     pub proxies: bool,
+    /// macOS mode: Linux apps started from macOS run in wsm's app host and each window is
+    /// contained in a real macOS window (`wsm-coherence --app-host`, `wsmbridge apps`).
+    pub contained: bool,
 }
 
 impl Default for Config {
@@ -88,6 +91,7 @@ impl Default for Session {
             tray: true,
             swap_ctrl_cmd: false,
             proxies: true,
+            contained: true,
         }
     }
 }

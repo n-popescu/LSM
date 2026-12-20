@@ -24,6 +24,11 @@
 //       out: {"ev":"hello","w","h"} (the main screen in points), then for what the person does to a
 //       proxy: "moved"/"resized" (with x, y, w, h), "minimized", "restored", "close", "focus".
 //       The agent makes the Linux window follow. Stdin closing ends it.
+//   wsmbridge apps --port PORT --token TOKEN [--host 10.0.2.2] [--selftest]
+//       Linux windows contained in real macOS windows: each window of wsm's app host (a headless
+//       compositor on the host, `wsm-coherence --app-host`) becomes a macOS window showing its
+//       frames, and the mouse, keys, resizing and closing go back to the Linux app. macOS does the
+//       rest (stacking, moving, minimising, Mission Control, focus). The wire is appwire.rs.
 //   wsmbridge activate PID      bring an app to the front
 //   wsmbridge version
 //
@@ -736,6 +741,380 @@ func runProxies(_ args: [String]) -> Never {
     exit(0)
 }
 
+// MARK: - apps (contained Linux windows)
+
+/// The app host's wire (crates/wsm-coherence/src/appwire.rs): u32 little-endian length, u8 kind,
+/// then the fields (u32 / f32 little-endian, strings as u32 length + UTF-8).
+struct Wire {
+    var b = Data()
+    mutating func u8(_ v: UInt8) { b.append(v) }
+    mutating func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { b.append(contentsOf: $0) } }
+    mutating func f32(_ v: Float) { u32(v.bitPattern) }
+    mutating func str(_ s: String) { let d = Data(s.utf8); u32(UInt32(d.count)); b.append(d) }
+    /// The message with its length in front.
+    func framed() -> Data {
+        var out = Data()
+        withUnsafeBytes(of: UInt32(b.count).littleEndian) { out.append(contentsOf: $0) }
+        out.append(b)
+        return out
+    }
+}
+
+struct WireReader {
+    let d: Data
+    var at: Int
+    init(_ d: Data) { self.d = d; at = d.startIndex }
+    mutating func u8() -> UInt8? { guard at < d.endIndex else { return nil }; defer { at += 1 }; return d[at] }
+    mutating func u32() -> UInt32? {
+        guard d.endIndex - at >= 4 else { return nil }
+        var v: UInt32 = 0
+        for i in 0..<4 { v |= UInt32(d[at + i]) << (8 * UInt32(i)) }
+        at += 4
+        return v
+    }
+    mutating func str() -> String? {
+        guard let n = u32().map(Int.init), d.endIndex - at >= n else { return nil }
+        defer { at += n }
+        return String(decoding: d[at..<(at + n)], as: UTF8.self)
+    }
+    var rest: Data { d.subdata(in: at..<d.endIndex) }
+}
+
+/// macOS virtual key codes (positions on the keyboard) to Linux evdev codes (the same positions).
+/// Cmd types as Ctrl, so Cmd+C / Cmd+V / Cmd+W do what a Mac user expects in Linux apps.
+let macToEvdev: [UInt16: UInt32] = [
+    0: 30, 1: 31, 2: 32, 3: 33, 4: 35, 5: 34, 6: 44, 7: 45, 8: 46, 9: 47, 10: 86, 11: 48,
+    12: 16, 13: 17, 14: 18, 15: 19, 16: 21, 17: 20, 18: 2, 19: 3, 20: 4, 21: 5, 22: 7, 23: 6,
+    24: 13, 25: 10, 26: 8, 27: 12, 28: 9, 29: 11, 30: 27, 31: 24, 32: 22, 33: 26, 34: 23, 35: 25,
+    36: 28, 37: 38, 38: 36, 39: 40, 40: 37, 41: 39, 42: 43, 43: 51, 44: 53, 45: 49, 46: 50, 47: 52,
+    48: 15, 49: 57, 50: 41, 51: 14, 53: 1,
+    54: 97, 55: 29, 56: 42, 57: 58, 58: 56, 59: 29, 60: 54, 61: 100, 62: 97,
+    65: 83, 67: 55, 69: 78, 71: 69, 75: 98, 76: 96, 78: 74, 81: 117,
+    82: 82, 83: 79, 84: 80, 85: 81, 86: 75, 87: 76, 88: 77, 89: 71, 91: 72, 92: 73,
+    96: 63, 97: 64, 98: 65, 99: 61, 100: 66, 101: 67, 103: 87, 109: 68, 111: 88,
+    114: 110, 115: 102, 116: 104, 117: 111, 118: 62, 119: 107, 120: 60, 121: 109, 122: 59,
+    123: 105, 124: 106, 125: 108, 126: 103,
+]
+
+/// The modifier flag each modifier key's code holds while it is down.
+let modifierFlag: [UInt16: NSEvent.ModifierFlags] = [
+    54: .command, 55: .command, 56: .shift, 60: .shift, 58: .option, 61: .option, 59: .control, 62: .control,
+]
+
+/// One contained Linux window's content: shows its frames, sends its input.
+final class AppView: NSView {
+    var id: UInt32 = 0
+    var send: (Wire) -> Void = { _ in }
+    /// The Linux window's size in pixels (the last frame's).
+    var pixels = CGSize(width: 1, height: 1)
+    var tracking: NSTrackingArea?
+
+    override var acceptsFirstResponder: Bool { true }
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.contentsGravity = .resize
+        layerContentsRedrawPolicy = .never
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ img: CGImage) {
+        pixels = CGSize(width: img.width, height: img.height)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.contentsScale = window?.backingScaleFactor ?? 1
+        layer?.contents = img
+        CATransaction.commit()
+    }
+
+    override func updateTrackingAreas() {
+        if let t = tracking { removeTrackingArea(t) }
+        tracking = NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect, .enabledDuringMouseDrag], owner: self)
+        addTrackingArea(tracking!)
+        super.updateTrackingAreas()
+    }
+
+    func msg(_ kind: UInt8, _ fill: (inout Wire) -> Void) {
+        var w = Wire()
+        w.u8(kind)
+        w.u32(id)
+        fill(&w)
+        send(w)
+    }
+
+    func pointer(_ e: NSEvent) {
+        let p = convert(e.locationInWindow, from: nil)
+        let scale = window?.backingScaleFactor ?? 1
+        msg(66) { $0.f32(Float(p.x * scale)); $0.f32(Float(p.y * scale)) }
+    }
+    func button(_ e: NSEvent, _ code: UInt32, _ down: Bool) {
+        pointer(e)
+        msg(67) { $0.u32(code); $0.u8(down ? 1 : 0) }
+    }
+    override func mouseMoved(with e: NSEvent) { pointer(e) }
+    override func mouseDragged(with e: NSEvent) { pointer(e) }
+    override func rightMouseDragged(with e: NSEvent) { pointer(e) }
+    override func otherMouseDragged(with e: NSEvent) { pointer(e) }
+    override func mouseDown(with e: NSEvent) {
+        window?.makeFirstResponder(self)
+        // Ctrl-click is the Mac's right click.
+        button(e, e.modifierFlags.contains(.control) ? 0x111 : 0x110, true)
+    }
+    override func mouseUp(with e: NSEvent) {
+        button(e, 0x110, false)
+        button(e, 0x111, false)
+    }
+    override func rightMouseDown(with e: NSEvent) { button(e, 0x111, true) }
+    override func rightMouseUp(with e: NSEvent) { button(e, 0x111, false) }
+    override func otherMouseDown(with e: NSEvent) { button(e, otherButton(e), true) }
+    override func otherMouseUp(with e: NSEvent) { button(e, otherButton(e), false) }
+    func otherButton(_ e: NSEvent) -> UInt32 {
+        switch e.buttonNumber { case 3: return 0x113; case 4: return 0x114; default: return 0x112 }
+    }
+    override func scrollWheel(with e: NSEvent) {
+        pointer(e)
+        // AppKit's deltas are "natural" already; positive y in the wire scrolls down (content up).
+        let precise = e.hasPreciseScrollingDeltas
+        let k: CGFloat = precise ? 1 : 15
+        msg(68) { $0.f32(Float(-e.scrollingDeltaX * k)); $0.f32(Float(-e.scrollingDeltaY * k)); $0.u8(precise ? 0 : 1) }
+    }
+
+    func key(_ code: UInt16, _ down: Bool) {
+        guard let k = macToEvdev[code] else { return }
+        msg(69) { $0.u32(k); $0.u8(down ? 1 : 0) }
+    }
+    override func keyDown(with e: NSEvent) {
+        // Linux apps repeat keys themselves.
+        if !e.isARepeat { key(e.keyCode, true) }
+    }
+    override func keyUp(with e: NSEvent) { key(e.keyCode, false) }
+    override func flagsChanged(with e: NSEvent) {
+        if e.keyCode == 57 { key(57, true); key(57, false); return }  // Caps Lock: a press each change
+        guard let f = modifierFlag[e.keyCode] else { return }
+        key(e.keyCode, e.modifierFlags.contains(f))
+    }
+    // Cmd+key combinations go to the Linux app, not to the (empty) macOS menu.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        guard window?.firstResponder === self, e.type == .keyDown else { return false }
+        if e.modifierFlags.contains(.command) && (e.keyCode == 12 || e.keyCode == 4) { return false }  // Cmd+Q, Cmd+H stay macOS's
+        keyDown(with: e)
+        return true
+    }
+}
+
+final class Apps: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let host: String
+    let port: UInt16
+    let token: String
+    let selftest: Bool
+    var fd: Int32 = -1                       // written on `out` only
+    let out = DispatchQueue(label: "apps-out")
+    var windows: [UInt32: NSWindow] = [:]    // main thread
+    var views: [UInt32: AppView] = [:]       // main thread
+    var frames = 0
+
+    init(host: String, port: UInt16, token: String, selftest: Bool) {
+        self.host = host
+        self.port = port
+        self.token = token
+        self.selftest = selftest
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        Thread.detachNewThread { self.run() }
+    }
+
+    func send(_ w: Wire) {
+        let d = w.framed()
+        out.async { if self.fd >= 0 { _ = HTTP.writeAll(self.fd, d) } }
+    }
+
+    /// Connects (again, with a growing pause, for as long as it runs) and reads the app host.
+    func run() {
+        var pause = 1.0
+        while true {
+            let started = Date()
+            if let fd = HTTP(host: host, port: port, prefix: "/").connect() {
+                out.sync { self.fd = fd }
+                var hello = Wire()
+                hello.u8(64); hello.str(token); hello.u8(1); hello.u8(85)
+                send(hello)
+                log("apps: connected to \(host):\(port)")
+                read(fd)
+                out.sync { close(self.fd); self.fd = -1 }
+                DispatchQueue.main.sync {
+                    for w in self.windows.values { w.delegate = nil; w.close() }
+                    self.windows = [:]
+                    self.views = [:]
+                }
+                log("apps: disconnected")
+            }
+            if selftest { exit(1) }
+            pause = Date().timeIntervalSince(started) > 30 ? 1 : min(pause * 2, 15)
+            Thread.sleep(forTimeInterval: pause)
+        }
+    }
+
+    func readFull(_ fd: Int32, _ n: Int) -> Data? {
+        var d = Data(count: n)
+        var got = 0
+        while got < n {
+            let r = d.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + got, n - got) }
+            if r <= 0 { return nil }
+            got += r
+        }
+        return d
+    }
+
+    func read(_ fd: Int32) {
+        while true {
+            guard let head = readFull(fd, 4) else { return }
+            var hr = WireReader(head)
+            guard let n = hr.u32(), n > 0, n < 200_000_000, let body = readFull(fd, Int(n)) else { return }
+            var r = WireReader(body)
+            switch r.u8() {
+            case 1:  // WINDOW
+                guard let id = r.u32(), let w = r.u32(), let h = r.u32(), let title = r.str(), let appId = r.str() else { return }
+                DispatchQueue.main.async { self.window(id, Int(w), Int(h), title, appId) }
+            case 2:  // FRAME
+                guard let id = r.u32(), r.u32() != nil, r.u32() != nil, let fmt = r.u8(), fmt == 1 else { continue }
+                let jpeg = r.rest
+                guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
+                      let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+                DispatchQueue.main.async {
+                    guard let v = self.views[id] else { return }
+                    v.show(img)
+                    self.frames += 1
+                    if self.frames == 1 || self.frames % 1000 == 0 { log("apps: frame \(self.frames)") }
+                    if self.selftest && self.frames == 3 { self.runSelftest(id) }
+                    self.next(id)
+                }
+            case 3:  // GONE
+                guard let id = r.u32() else { return }
+                DispatchQueue.main.async {
+                    if let w = self.windows.removeValue(forKey: id) { w.delegate = nil; w.close() }
+                    self.views[id] = nil
+                }
+            default:
+                continue
+            }
+        }
+    }
+
+    /// CI: type A into the window through AppKit's own event path, then leave a few seconds for
+    /// the window list to see the window.
+    func runSelftest(_ id: UInt32) {
+        guard let win = windows[id] else { return }
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: win.windowNumber,
+                                        context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0) {
+                NSApp.sendEvent(e)
+            }
+        }
+        log("apps: selftest ok (\(frames) frames, \(win.title))")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { exit(0) }
+    }
+
+    func next(_ id: UInt32) {
+        var w = Wire()
+        w.u8(65); w.u32(id)
+        send(w)
+    }
+
+    func idOf(_ n: Notification) -> UInt32? {
+        guard let w = n.object as? NSWindow else { return nil }
+        return windows.first(where: { $0.value === w })?.key
+    }
+
+    func window(_ id: UInt32, _ w: Int, _ h: Int, _ title: String, _ appId: String) {
+        let label = title.isEmpty ? appId : title
+        if let win = windows[id] {
+            win.title = label
+            // The app chose another size itself: follow it (not while the person drags an edge).
+            let scale = win.backingScaleFactor
+            let want = NSSize(width: CGFloat(w) / scale, height: CGFloat(h) / scale)
+            if !win.inLiveResize, let v = views[id], abs(v.bounds.width - want.width) > 1 || abs(v.bounds.height - want.height) > 1 {
+                win.setContentSize(want)
+            }
+            return
+        }
+        let scale = NSScreen.main?.backingScaleFactor ?? 1
+        let v = AppView(frame: NSRect(x: 0, y: 0, width: CGFloat(w) / scale, height: CGFloat(h) / scale))
+        v.id = id
+        v.send = { [weak self] m in self?.send(m) }
+        let win = NSWindow(contentRect: v.frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                           backing: .buffered, defer: false)
+        win.title = label
+        win.contentView = v
+        win.delegate = self
+        win.isReleasedWhenClosed = false
+        win.tabbingMode = .disallowed
+        win.acceptsMouseMovedEvents = true
+        win.contentMinSize = NSSize(width: 120, height: 80)
+        if let last = windows.values.max(by: { $0.windowNumber < $1.windowNumber }) {
+            win.setFrameTopLeftPoint(win.cascadeTopLeft(from: NSPoint(x: last.frame.minX, y: last.frame.maxY)))
+        } else {
+            win.center()
+        }
+        windows[id] = win
+        views[id] = v
+        win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(v)
+        NSApp.activate(ignoringOtherApps: true)
+        next(id)
+    }
+
+    func resized(_ n: Notification) {
+        guard let id = idOf(n), let win = windows[id], let v = views[id] else { return }
+        let s = win.backingScaleFactor
+        var m = Wire()
+        m.u8(70); m.u32(id); m.u32(UInt32(max(1, v.bounds.width * s))); m.u32(UInt32(max(1, v.bounds.height * s)))
+        send(m)
+    }
+    // While dragging an edge too, so the app follows live (the host turns each into a mode change).
+    func windowDidResize(_ n: Notification) { resized(n) }
+    func windowDidEndLiveResize(_ n: Notification) { resized(n) }
+
+    func windowShouldClose(_ w: NSWindow) -> Bool {
+        // The Linux app decides (it may ask to save); its window going away closes this one.
+        guard let id = windows.first(where: { $0.value === w })?.key else { return true }
+        var m = Wire()
+        m.u8(71); m.u32(id)
+        send(m)
+        return false
+    }
+    func windowDidBecomeKey(_ n: Notification) {
+        guard let id = idOf(n) else { return }
+        var m = Wire()
+        m.u8(72); m.u32(id)
+        send(m)
+    }
+    func windowDidResignKey(_ n: Notification) {
+        guard let id = idOf(n) else { return }
+        var m = Wire()
+        m.u8(73); m.u32(id)
+        send(m)
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { false }
+}
+
+func runApps(_ args: [String]) -> Never {
+    guard let port = arg("--port", args).flatMap({ UInt16($0) }), let token = arg("--token", args) else {
+        log("apps needs --port PORT --token TOKEN [--host 10.0.2.2]")
+        exit(2)
+    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let a = Apps(host: arg("--host", args) ?? "10.0.2.2", port: port, token: token, selftest: args.contains("--selftest"))
+    app.delegate = a
+    app.run()
+    exit(0)
+}
+
 // MARK: - main
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -744,12 +1123,13 @@ case "windows": runWindows(args)
 case "view": runView(args)
 case "tray": runTray(args)
 case "proxies": runProxies(args)
+case "apps": runApps(args)
 case "activate":
     if let p = args.dropFirst().first.flatMap({ pid_t($0) }), let a = NSRunningApplication(processIdentifier: p) {
         a.activate(options: [.activateAllWindows])
     }
 case "version": print(bridgeVersion)
 default:
-    log("usage: wsmbridge windows|view|tray|proxies|activate|version (see the source header)")
+    log("usage: wsmbridge windows|view|tray|proxies|apps|activate|version (see the source header)")
     exit(2)
 }

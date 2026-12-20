@@ -15,6 +15,8 @@ mod logs;
 #[cfg(unix)]
 mod proxies;
 #[cfg(unix)]
+mod contained;
+#[cfg(unix)]
 mod session;
 #[cfg(unix)]
 mod settings;

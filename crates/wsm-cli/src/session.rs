@@ -205,6 +205,8 @@ struct Agent {
     saved_input: Mutex<Option<Vec<(String, String)>>>,
     /// macOS mode's proxy windows (`proxies`), dropped in Linux mode.
     proxies: Mutex<Option<crate::proxies::Proxies>>,
+    /// The app host and its macOS side (`contained.rs`), once macOS mode first needs them.
+    contained: Mutex<Option<crate::contained::Contained>>,
     quitting: Mutex<bool>,
     catalog: Mutex<Vec<App>>,
     adhoc: Mutex<HashMap<String, App>>,
@@ -516,7 +518,39 @@ impl Agent {
     }
 
     /// macOS mode's proxy windows, unless they run already or are turned off.
+    /// The app host, in macOS mode (it then stays, whatever the mode, so its apps live on).
+    fn start_contained(&self) {
+        if !self.cfg.contained || *self.mode.lock().unwrap() != Mode::MacOs { return; }
+        let mut c = self.contained.lock().unwrap();
+        if c.as_ref().is_some_and(crate::contained::Contained::alive) { return; }
+        *c = None;
+        match crate::contained::start(&self.t()) {
+            Ok(n) => *c = Some(n),
+            Err(e) => log::warn!("session: no contained windows: {e:#}"),
+        }
+    }
+
+    /// Run `cmd` in the app host when macOS mode contains Linux windows; false when it does not.
+    fn launch_contained(&self, id: &str, cmd: &str) -> bool {
+        if *self.mode.lock().unwrap() != Mode::MacOs { return false; }
+        self.start_contained();
+        let c = self.contained.lock().unwrap();
+        let Some(c) = c.as_ref().filter(|c| c.alive()) else { return false };
+        match c.launch(cmd) {
+            Ok(()) => { log::info!("session: launching {id} contained: {cmd}"); true }
+            Err(e) => { log::warn!("session: launching {id} contained: {e:#}"); false }
+        }
+    }
+
+    /// The app host's app ids that are the catalog app `id`.
+    fn contained_of(&self, id: &str) -> Vec<String> {
+        if self.contained.lock().unwrap().is_none() { return Vec::new(); }
+        let cat = self.catalog.lock().unwrap();
+        crate::contained::app_ids().into_iter().filter(|a| linuxapps::match_class(&cat, a).is_some_and(|x| x.id == id)).collect()
+    }
+
     fn start_proxies(&self) {
+        self.start_contained();
         if !self.cfg.proxies || *self.mode.lock().unwrap() != Mode::MacOs { return; }
         let mut p = self.proxies.lock().unwrap();
         if p.as_ref().is_some_and(crate::proxies::Proxies::alive) { return; }
@@ -654,7 +688,7 @@ impl linuxapps::Host for Agent {
             Some(cmd) => {
                 log::info!("session: launching {id} from macOS: {cmd}");
                 self.launched.lock().unwrap().insert(id.to_string(), Instant::now());
-                hypr::batch(&[format!("exec {cmd}")]);
+                if !self.launch_contained(id, &cmd) { hypr::batch(&[format!("exec {cmd}")]); }
                 "launched".into()
             }
             None => "unknown".into(),
@@ -664,7 +698,7 @@ impl linuxapps::Host for Agent {
         match self.window_of(id) { Some(a) => { self.raise(&a); "ok".into() } None => "none".into() }
     }
     fn alive(&self, id: &str) -> String {
-        let yes = self.window_of(id).is_some() || recent(&self.launched, id, Duration::from_secs(30)) || recent(&self.host_opened, id, Duration::from_secs(10));
+        let yes = self.window_of(id).is_some() || !self.contained_of(id).is_empty() || recent(&self.launched, id, Duration::from_secs(30)) || recent(&self.host_opened, id, Duration::from_secs(10));
         if yes { "yes".into() } else { "no".into() }
     }
     fn open(&self, id: &str, args: &[String]) -> String {
@@ -686,13 +720,14 @@ impl linuxapps::Host for Agent {
         let cmd = linuxapps::exec_with(&exec, &host_args);
         log::info!("session: opening {} item(s) with {id} from macOS: {cmd}", host_args.len());
         self.launched.lock().unwrap().insert(id.to_string(), Instant::now());
-        hypr::batch(&[format!("exec {cmd}")]);
+        if !self.launch_contained(id, &cmd) { hypr::batch(&[format!("exec {cmd}")]); }
         "ok".into()
     }
     fn close(&self, id: &str) -> String {
         let addrs: Vec<String> = self.windows.lock().unwrap().iter().filter(|(_, w)| w.app == id).map(|(a, _)| a.clone()).collect();
         log::info!("session: closing {} window(s) of {id} (quit from macOS)", addrs.len());
         hypr::batch(&addrs.iter().map(|a| format!("closewindow address:{a}")).collect::<Vec<_>>());
+        for a in self.contained_of(id) { crate::contained::close(&a); }
         "ok".into()
     }
 }
@@ -735,7 +770,7 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     let agent = Arc::new(Agent {
         name: name.to_string(), cfg: cfg.clone(), exe: std::env::current_exe()?,
         target: (m.user.clone(), m.ssh_port, key), gpu: m.gpu,
-        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), parked: Mutex::new(Vec::new()), coherence: Mutex::new(None), proxies: Mutex::new(None), saved_input: Mutex::new(None), bar_hidden: Mutex::new(false), quitting: Mutex::new(false),
+        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), parked: Mutex::new(Vec::new()), coherence: Mutex::new(None), proxies: Mutex::new(None), contained: Mutex::new(None), saved_input: Mutex::new(None), bar_hidden: Mutex::new(false), quitting: Mutex::new(false),
         catalog: Mutex::new(if cfg.dock_apps { linuxapps::catalog() } else { Vec::new() }),
         adhoc: Mutex::default(), windows: Mutex::default(), launched: Mutex::default(), host_opened: Mutex::default(), jobs: Mutex::new(None),
     });
@@ -832,6 +867,7 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     if *agent.mode.lock().unwrap() == Mode::MacOs { log::info!("session: {}", agent.set_mode(Mode::Linux)); }
     *agent.quitting.lock().unwrap() = true;
     *agent.proxies.lock().unwrap() = None;
+    *agent.contained.lock().unwrap() = None;
     agent.mac_input(false);
     let _ = std::fs::remove_file(&ctl);
     if let Some((mut c, stdin)) = agent.coherence.lock().unwrap().take() { drop(stdin); let _ = c.wait(); }

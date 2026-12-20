@@ -37,6 +37,22 @@ grep -q '"key": *"Enter"' "$work/posts.log" || { echo "Return did not reach the 
 screencapture -x "$work/../bridge-view.png" || true
 kill $v 2>/dev/null || true
 
+echo "== apps"
+python3 "$here/fake-apphost.py" "$work/f.jpg" "$work/apps-in.log" > "$work/aport" &
+asrv=$!
+sleep 1
+"$bin" apps --host 127.0.0.1 --port "$(cat "$work/aport")" --token tok --selftest 2> "$work/apps.log" &
+ap=$!
+sleep 4
+"$bin" windows --once > "$work/w4.json"
+wait $ap || { cat "$work/apps.log"; echo "wsmbridge apps selftest failed"; exit 1; }
+kill $asrv 2>/dev/null || true
+cat "$work/apps.log"; echo "from the bridge:"; sort "$work/apps-in.log" | uniq -c | head -20
+grep -q "selftest ok" "$work/apps.log" || { echo "no frames shown"; exit 1; }
+python3 -c "import json,sys; w=json.load(open(sys.argv[1])); m=[x for x in w if x['title']=='CI contained']; print(m); assert m and m[0]['w']>=320, 'contained window missing or wrong size'" "$work/w4.json"
+grep -q "key 7 30 1" "$work/apps-in.log" && grep -q "key 7 30 0" "$work/apps-in.log" || { echo "the A key did not reach the app host as evdev 30"; exit 1; }
+grep -q "^focus" "$work/apps-in.log" || { echo "no focus sent"; exit 1; }
+
 echo "== proxies"
 # A Linux window's stand-in: placed where the agent says, then moved, resized, minimised, restored
 # and closed through AppKit (--selftest), each of which must come back as an event.
