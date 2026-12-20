@@ -77,6 +77,8 @@ pub struct State {
     buttons: u8,
     pressed: Vec<u32>,
     commits: u64,
+    /// Longest `render` (framebuffer -> shm copies) since the last stats line.
+    worst_render: Duration,
 }
 
 fn app_id(app: &str) -> String {
@@ -104,7 +106,10 @@ impl State {
         let keep: Vec<u64> = layout.iter().map(|h| h.key).collect();
         let gone: Vec<u64> = self.wins.keys().filter(|k| !keep.contains(k)).copied().collect();
         for k in gone {
-            if let Some(w) = self.wins.remove(&k) { self.by_surface.remove(&w.surface.id()); }
+            if let Some(w) = self.wins.remove(&k) {
+                log::debug!("window closed: {} ({}x{})", w.host.title, w.host.rect.w, w.host.rect.h);
+                self.by_surface.remove(&w.surface.id());
+            }
             if self.ptr_win == Some(k) { self.ptr_win = None; }
         }
         for h in layout {
@@ -113,6 +118,7 @@ impl State {
                 Some(win) => {
                     let resized = win.host.rect.w != w || win.host.rect.h != hh;
                     if resized {
+                        log::debug!("window resized: {} -> {w}x{hh}", h.title);
                         win.top.set_min_size(w, hh);
                         win.top.set_max_size(w, hh);
                         win.shm = None;
@@ -125,6 +131,7 @@ impl State {
                     win.host = h;
                 }
                 None => {
+                    log::debug!("window opened: {} ({}) {w}x{hh} at {},{}", h.title, h.app, h.rect.x, h.rect.y);
                     let surface = self.compositor.create_surface(qh, ());
                     let xdg = self.wm.get_xdg_surface(&surface, qh, h.key);
                     let top = xdg.get_toplevel(qh, h.key);
@@ -163,7 +170,7 @@ impl State {
             if !ready { continue; }
             if self.wins[&k].shm.is_none() {
                 let (w, h) = (self.wins[&k].host.rect.w, self.wins[&k].host.rect.h);
-                match self.new_shm(qh, k, w, h) { Ok(s) => self.wins.get_mut(&k).unwrap().shm = Some(s), Err(e) => { eprintln!("wsm-coherence: shm: {e:#}"); continue; } }
+                match self.new_shm(qh, k, w, h) { Ok(s) => self.wins.get_mut(&k).unwrap().shm = Some(s), Err(e) => { log::error!("shared memory buffer for a {w}x{h} window: {e:#}"); continue; } }
             }
             let fb = self.fb.lock().unwrap();
             let win = self.wins.get_mut(&k).unwrap();
@@ -253,6 +260,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, u64> for State {
     fn event(s: &mut Self, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, key: &u64, _: &Connection, _: &QueueHandle<Self>) {
         if let xdg_toplevel::Event::Close = e {
             // Closing the host window closes the macOS window: bring its app forward, then Cmd+W.
+            log::info!("host window closed by the user: sending Cmd+W to macOS");
             let Some(w) = s.wins.get(key) else { return };
             if w.host.key == geom::MENUBAR_KEY { return; }
             if let Some(ssh) = &s.ssh { ssh.activate(w.host.pid); }
@@ -387,7 +395,7 @@ pub fn run(o: Opts) -> Result<()> {
         pointer: None, keyboard: None,
         wins: HashMap::new(), by_surface: HashMap::new(),
         fb: fb.clone(), rfb, ssh: o.ssh.clone(), geom, guest: Vec::new(),
-        ptr_win: None, ptr_xy: (0, 0), buttons: 0, pressed: Vec::new(), commits: 0,
+        ptr_win: None, ptr_xy: (0, 0), buttons: 0, pressed: Vec::new(), commits: 0, worst_render: Duration::ZERO,
     };
     let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=8, ()).ok();
     let (t0, mut tstat, mut last_updates, mut last_commits, mut dumped) = (Instant::now(), Instant::now(), 0u64, 0u64, false);
@@ -411,7 +419,9 @@ pub fn run(o: Opts) -> Result<()> {
         let update = s.geom.lock().unwrap().take();
         if let Some(g) = update { s.guest = g; s.apply_layout(&qh); }
         s.take_damage();
+        let tr = Instant::now();
         s.render(&qh);
+        s.worst_render = s.worst_render.max(tr.elapsed());
         if let Some(path) = &o.dump && !dumped && fb.lock().unwrap().updates >= 1 && t0.elapsed() >= Duration::from_secs(2) {
             let f = fb.lock().unwrap();
             let mut ppm = format!("P6\n{} {}\n255\n", f.w, f.h).into_bytes();
@@ -419,11 +429,18 @@ pub fn run(o: Opts) -> Result<()> {
             std::fs::write(path, ppm)?;
             dumped = true;
         }
-        if o.stats && tstat.elapsed() >= Duration::from_secs(2) {
+        let period = if o.stats { Duration::from_secs(2) } else { Duration::from_secs(10) };
+        if tstat.elapsed() >= period {
             let u = fb.lock().unwrap().updates;
             let secs = tstat.elapsed().as_secs_f64();
-            eprintln!("wsm-coherence: {} windows, {:.0} display updates/s, {:.0} commits/s",
-                s.wins.len(), (u - last_updates) as f64 / secs, (s.commits - last_commits) as f64 / secs);
+            let line = format!("{} windows, {:.0} display updates/s, {:.0} commits/s, slowest frame copy {:.1} ms",
+                s.wins.len(), (u - last_updates) as f64 / secs, (s.commits - last_commits) as f64 / secs, s.worst_render.as_secs_f64() * 1000.0);
+            if o.stats { eprintln!("wsm-coherence: {line}"); }
+            log::debug!("{line}");
+            if s.worst_render > Duration::from_millis(12) {
+                log::warn!("slow: copying a frame into the windows took {:.1} ms (busy host CPU or very large windows)", s.worst_render.as_secs_f64() * 1000.0);
+            }
+            s.worst_render = Duration::ZERO;
             (last_updates, last_commits, tstat) = (u, s.commits, Instant::now());
         }
         if o.exit_after.is_some_and(|d| t0.elapsed() >= d) { return Ok(()); }

@@ -119,6 +119,7 @@ pub fn capture_loop(handle: u32, fps: u32, quality: u8, shared: Shared) -> Resul
         if cap.frame.failed || cap.frame.format.is_none() {
             fr.destroy();
             failures += 1;
+            if failures == 5 { log::warn!("window capture failing ({failures} in a row)"); }
             if failures > 50 { bail!("window capture keeps failing (window closed?)"); }
             std::thread::sleep(Duration::from_millis(100));
             continue;

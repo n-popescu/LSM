@@ -70,7 +70,13 @@ pub fn session_env() -> Vec<(String, String)> {
 fn hyprctl(args: &[&str]) -> Option<String> {
     let mut c = Command::new("hyprctl");
     if let Some(i) = instance().filter(|i| i.discovered) { c.args(["--instance", &i.signature]); }
-    let o = c.args(args).output().ok()?;
+    let t = std::time::Instant::now();
+    let o = match c.args(args).output() {
+        Ok(o) => o,
+        Err(e) => { log::debug!("hyprctl {args:?}: {e}"); return None; }
+    };
+    if t.elapsed() > Duration::from_millis(500) { log::warn!("slow: hyprctl {} took {} ms", args.first().unwrap_or(&""), t.elapsed().as_millis()); }
+    if !o.status.success() { log::debug!("hyprctl {args:?} exited {:?}: {}", o.status.code(), String::from_utf8_lossy(&o.stderr).trim()); }
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
@@ -123,7 +129,9 @@ pub fn wait_window(pid: u32, limit: Duration) -> Option<Window> {
 
 /// Run dispatchers in one hyprctl call (one IPC round trip, applied atomically from our side).
 pub fn batch(cmds: &[String]) -> bool {
-    hyprctl(&["--batch", &cmds.iter().map(|c| format!("dispatch {c}")).collect::<Vec<_>>().join(" ; ")]).is_some()
+    let ok = hyprctl(&["--batch", &cmds.iter().map(|c| format!("dispatch {c}")).collect::<Vec<_>>().join(" ; ")]).is_some();
+    if ok { log::debug!("hyprctl: {}", cmds.join(" ; ")); } else { log::warn!("hyprctl failed: {}", cmds.join(" ; ")); }
+    ok
 }
 
 /// Park the window on the hidden special workspace without switching the user's view.

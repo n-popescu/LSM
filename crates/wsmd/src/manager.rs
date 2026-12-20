@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+use log::{debug, error, info, trace, warn};
 use wsm_core::hostinfo;
+use wsm_core::timed;
 use wsm_core::manifest::Manifest;
 use wsm_core::paths::{self, InstanceDirs};
 use wsm_core::provider::{self, Runtime};
@@ -81,7 +83,7 @@ impl Manager {
     // ---------------------------------------------------------------- create
     pub fn create(&self, name: &str, args: &Value, progress: Progress) -> Result<Value> {
         let l = self.lock(name);
-        let _g = l.lock().unwrap();
+        let _g = acquire(&l, name, "create");
         anyhow::ensure!(
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
             "instance name must be [A-Za-z0-9_-]"
@@ -124,7 +126,10 @@ impl Manager {
             }
         }
         m.validate()?;
+        info!("create '{name}': base {}, {} MiB RAM, {} vCPUs, display {}, gpu {gpu}, kind {}, passthrough {:?}",
+            base.display(), m.ram_mib, m.vcpus, m.display, m.kind, m.passthrough);
         if !self.rt.missing().is_empty() {
+            error!("create '{name}': runtime incomplete, missing {:?}", self.rt.missing());
             bail!("runtime incomplete, missing: {:?}", self.rt.missing());
         }
         // The paravirtual GPU is reims-vgpu's device, built into WSM's Windows QEMU. A distribution
@@ -136,6 +141,7 @@ impl Manager {
         std::fs::create_dir_all(d.logs())?;
         ssh::restrict_to_owner(&d.root);
         progress("creating overlay disk");
+        let t_create = timed!(60_000, "create '{name}'");
         let mut c = Command::new(self.rt.qemu_img());
         c.args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"]).arg(&base).arg(d.disk());
         let st = ssh::hidden(&mut c).status()?;
@@ -159,11 +165,14 @@ impl Manager {
         let host_key = if lite_data.is_some() { Some(std::fs::read_to_string(ssh::ensure_host_key(&d.keys())?)?) } else { None };
         seed::write_config_disk(&d.config_disk(), &m.user, &format!("wsm-{}", name.replace('_', "-")), &pubkey, host_key.as_deref())?;
         m.save(&d.manifest())?;
+        drop(t_create);
+        info!("create '{name}': done (ssh port {})", m.ssh_port);
         Ok(json!({"name": name, "ssh_port": m.ssh_port, "gpu": gpu}))
     }
 
     /// Per-instance OpenCore: template for this host's CPU vendor + identity + vCPU topology patch.
     fn regen_opencore(&self, m: &mut Manifest) -> Result<()> {
+        let _t = timed!(5_000, "OpenCore image for '{}' ({} vCPUs, display {})", m.name, m.vcpus, m.display);
         let tmpl = self.rt.oc_template(hostinfo::cpu_vendor().oc_variant());
         let id = wsm_core::opencore::Identity {
             serial: &m.smbios_serial, mlb: &m.smbios_mlb, uuid: &m.smbios_uuid, rom: m.rom(),
@@ -183,11 +192,13 @@ impl Manager {
 
     pub fn delete(&self, name: &str) -> Result<Value> {
         let l = self.lock(name);
-        let _g = l.lock().unwrap();
+        let _g = acquire(&l, name, "delete");
         let (_, d) = self.load(name)?;
         if provider::running_pid(&d).is_some() {
+            warn!("delete '{name}': refused, instance is running");
             bail!("instance is running; `wsm stop --kill` first");
         }
+        info!("delete '{name}': removing {}", d.root.display());
         std::fs::remove_dir_all(&d.root)?;
         Ok(json!({}))
     }
@@ -228,11 +239,21 @@ impl Manager {
 
     fn state_is_fresh(&self, m: &Manifest, d: &InstanceDirs) -> bool {
         let Ok(s) = std::fs::read_to_string(d.state_meta()) else { return false };
-        let Ok(meta) = serde_json::from_str::<StateMeta>(&s) else { return false };
-        d.state().exists()
-            && meta.disk_len == std::fs::metadata(d.disk()).map(|x| x.len()).unwrap_or(0)
-            && meta.disk_mtime_ns == mtime_ns(&d.disk())
-            && meta.ram_mib == m.ram_mib && meta.vcpus == m.vcpus && meta.gpu == m.gpu
+        let Ok(meta) = serde_json::from_str::<StateMeta>(&s) else {
+            warn!("'{}': state.json is unreadable; the saved state will be discarded", m.name);
+            return false;
+        };
+        let checks = [
+            ("state file", d.state().exists()),
+            ("disk size", meta.disk_len == std::fs::metadata(d.disk()).map(|x| x.len()).unwrap_or(0)),
+            ("disk mtime", meta.disk_mtime_ns == mtime_ns(&d.disk())),
+            ("RAM", meta.ram_mib == m.ram_mib),
+            ("vCPUs", meta.vcpus == m.vcpus),
+            ("GPU", meta.gpu == m.gpu),
+        ];
+        let stale: Vec<&str> = checks.iter().filter(|c| !c.1).map(|c| c.0).collect();
+        if !stale.is_empty() { debug!("'{}': saved state is stale: {} changed since it was saved", m.name, stale.join(", ")); }
+        stale.is_empty()
     }
 
     fn drop_state(&self, d: &InstanceDirs) {
@@ -242,24 +263,40 @@ impl Manager {
 
     /// `wait`: "none" returns once QEMU is up (serial available), "ssh" waits for SSH.
     pub fn start(&self, name: &str, wait: &str, force_cold: bool, progress: Progress) -> Result<Value> {
+        let r = self.start_inner(name, wait, force_cold, progress);
+        if let Err(e) = &r { error!("start '{name}' failed: {e:#}"); }
+        r
+    }
+
+    fn start_inner(&self, name: &str, wait: &str, force_cold: bool, progress: Progress) -> Result<Value> {
         let l = self.lock(name);
-        let _g = l.lock().unwrap();
+        let _g = acquire(&l, name, "start");
         let (mut m, d) = self.load(name)?;
         self.touch(name);
         if let Some(pid) = provider::running_pid(&d) {
+            trace!("start '{name}': already running (pid {pid})");
             if wait == "ssh" && self.ssh_ready.lock().unwrap().get(name) != Some(&pid) {
                 let key = d.keys().join("id_ed25519");
                 let target = Target { user: &m.user, port: m.ssh_port, key: &key };
                 let deadline = Instant::now();
+                let t = timed!(10_000, "'{name}': SSH on a running instance (pid {pid})");
+                let mut next_note = 10;
                 while !ssh::ready(&target) {
+                    if deadline.elapsed().as_secs() >= next_note {
+                        warn!("'{name}': still waiting for SSH after {}s (QEMU pid {pid} is running; is the guest booted? see `wsm logs --file serial.log`)", next_note);
+                        next_note *= 2;
+                    }
                     anyhow::ensure!(deadline.elapsed() < Duration::from_secs(120), "SSH did not become ready");
                     anyhow::ensure!(provider::running_pid(&d).is_some(), "QEMU exited while waiting for SSH");
                     std::thread::sleep(Duration::from_millis(250));
                 }
+                drop(t);
                 self.ssh_ready.lock().unwrap().insert(name.to_string(), pid);
             }
             return Ok(json!({"already_running": true, "pid": pid, "mode": "running"}));
         }
+        info!("start '{name}': wait={wait} cold={force_cold} ({} MiB, {} vCPUs, accel {}, gpu {}, passthrough {:?})",
+            m.ram_mib, m.vcpus, m.accel, m.gpu, m.passthrough);
         let _gpu_guard = if m.gpu { Some(self.gpu_start.lock().unwrap()) } else { None };
         if m.gpu
             && let Some(o) = self.other_gpu_running(name) {
@@ -270,6 +307,7 @@ impl Manager {
         }
         if std::net::TcpListener::bind(("127.0.0.1", m.ssh_port)).is_err() {
             let np = suspend::free_port()?;
+            warn!("start '{name}': SSH port {} is in use by another program; moving to {np}", m.ssh_port);
             progress(&format!("ssh port {} is taken, using {np}", m.ssh_port));
             m.ssh_port = np;
             m.save(&d.manifest())?;
@@ -288,12 +326,15 @@ impl Manager {
         self.pool.invalidate(name);
         let fresh = !force_cold && self.state_is_fresh(&m, &d);
         if !fresh && d.state().exists() {
+            warn!("start '{name}': discarding saved state ({}): {}", if force_cold { "--cold" } else { "stale" },
+                std::fs::metadata(d.state()).map(|x| format!("{} MB", x.len() >> 20)).unwrap_or_default());
             progress("saved state is stale, discarding it (cold boot)");
             self.drop_state(&d);
         }
         
         let mode = if fresh {
             progress("resuming from saved state");
+            let t_resume = timed!(5_000, "resume '{name}' ({} MB of state)", std::fs::metadata(d.state()).map(|x| x.len() >> 20).unwrap_or(0));
             let pid = provider::spawn(&m, &d, &self.rt, true)?;
             self.hub_for(&m, &d);
             let feeder = {
@@ -302,11 +343,15 @@ impl Manager {
             };
             let res = (|| -> Result<()> {
                 // Keep the stream open until QEMU leaves "inmigrate": it never closes the socket itself.
+                let tf = timed!(4_000, "resume '{name}': feeding the state stream");
                 let _stream = feeder.join().map_err(|_| anyhow::anyhow!("feeder panicked"))??;
+                drop(tf);
                 let mut q = self.qmp_wait(&d, 30)?;
                 let t = Instant::now();
+                let mut last = String::new();
                 loop {
                     let s = q.status()?;
+                    if s != last { debug!("resume '{name}': VM state {s} after {} ms", t.elapsed().as_millis()); last = s.clone(); }
                     if s == "paused" || s == "running" { break; }
                     if s == "internal-error" || t.elapsed() > Duration::from_secs(30) { bail!("restore ended in state {s}"); }
                     std::thread::sleep(Duration::from_millis(50));
@@ -315,6 +360,8 @@ impl Manager {
                 Ok(())
             })();
             if let Err(e) = res {
+                t_resume.cancel();
+                error!("resume '{name}' failed: {e:#}; killing QEMU {pid}, keeping the state as state.bin.failed");
                 provider::kill(pid);
                 // The state file stays: a failed restore must not destroy the only copy.
                 let _ = std::fs::rename(d.state(), d.root.join("state.bin.failed"));
@@ -322,31 +369,51 @@ impl Manager {
                 bail!("resume failed: {e:#}; see {}; falling back requires `wsm start --cold`", d.logs().join("qemu.err.log").display());
             }
             self.drop_state(&d); // the guest now diverges from the saved image
+            drop(t_resume);
             sync_clock_when_ready(&m, &d);
             "resume"
         } else {
             progress("cold boot");
+            let t = timed!(5_000, "cold boot '{name}': QEMU up");
             provider::spawn(&m, &d, &self.rt, false)?;
             self.hub_for(&m, &d);
             self.qmp_wait(&d, 30)?;
+            drop(t);
             "cold"
         };
         #[cfg(target_os = "linux")]
         pin_vcpus(&d, m.vcpus as usize);
         let qemu_up = t0.elapsed().as_secs_f64();
+        info!("start '{name}': {mode}, QEMU up in {qemu_up:.2}s (pid {:?})", provider::running_pid(&d));
         let mut ssh_s = None;
         if wait == "ssh" {
             progress("waiting for SSH");
             let key = d.keys().join("id_ed25519");
             let t = Target { user: &m.user, port: m.ssh_port, key: &key };
             let limit = Duration::from_secs(if mode == "resume" { 60 } else { 120 });
+            // Typical: ~2 s after a resume, 25-40 s for a cold boot.
+            let ts = timed!(if mode == "resume" { 8_000 } else { 60_000 }, "start '{name}': SSH ready after {mode}");
+            let mut next_note = if mode == "resume" { 10 } else { 45 };
             while t0.elapsed() < limit {
                 if ssh::ready(&t) { ssh_s = Some(t0.elapsed().as_secs_f64()); break; }
-                if provider::running_pid(&d).is_none() { bail!("QEMU exited during boot; see {}", d.logs().join("qemu.err.log").display()); }
+                if provider::running_pid(&d).is_none() {
+                    ts.cancel();
+                    error!("start '{name}': QEMU exited during boot; last lines of qemu.err.log:\n{}", tail_file(&d.logs().join("qemu.err.log"), 15));
+                    bail!("QEMU exited during boot; see {}", d.logs().join("qemu.err.log").display());
+                }
+                if t0.elapsed().as_secs() >= next_note {
+                    warn!("start '{name}': no SSH yet after {}s; last serial output: {}", next_note, tail_file(&d.logs().join("serial.log"), 1).trim());
+                    next_note += 30;
+                }
                 // ssh::ready gates on a cheap banner read, so a short pause only trims the tail latency.
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if ssh_s.is_none() { bail!("SSH did not come up within {limit:?}"); }
+            if ssh_s.is_none() {
+                ts.cancel();
+                error!("start '{name}': SSH did not come up within {limit:?}; last serial lines:\n{}", tail_file(&d.logs().join("serial.log"), 15));
+                bail!("SSH did not come up within {limit:?}");
+            }
+            drop(ts);
             if let Some(pid) = provider::running_pid(&d) {
                 self.ssh_ready.lock().unwrap().insert(name.to_string(), pid);
             }
@@ -371,22 +438,39 @@ impl Manager {
 
     fn qmp_wait(&self, d: &InstanceDirs, secs: u64) -> Result<Qmp> {
         let t = Instant::now();
+        let mut tries = 0u32;
         loop {
+            tries += 1;
             match Qmp::connect(&d.qmp_sock(), Duration::from_secs(5)) {
-                Ok(q) => return Ok(q),
-                Err(e) if t.elapsed() > Duration::from_secs(secs) => return Err(e).context("QMP never came up"),
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                Ok(q) => {
+                    let e = t.elapsed();
+                    if e > Duration::from_secs(3) { warn!("slow: QMP took {} to answer ({tries} attempts)", wsm_core::logging::human(e)); }
+                    else { debug!("QMP up after {} ms ({tries} attempts)", e.as_millis()); }
+                    return Ok(q);
+                }
+                Err(e) if t.elapsed() > Duration::from_secs(secs) => {
+                    error!("QMP never came up at {} after {secs}s: {e:#}", d.qmp_sock().display());
+                    return Err(e).context("QMP never came up");
+                }
+                Err(e) => { trace!("QMP not up yet: {e:#}"); std::thread::sleep(Duration::from_millis(50)) }
             }
         }
     }
 
     // --------------------------------------------------------------- suspend
     pub fn suspend(&self, name: &str, progress: Progress) -> Result<Value> {
+        let r = self.suspend_inner(name, progress);
+        if let Err(e) = &r { error!("suspend '{name}' failed: {e:#}"); }
+        r
+    }
+
+    fn suspend_inner(&self, name: &str, progress: Progress) -> Result<Value> {
         let l = self.lock(name);
-        let _g = l.lock().unwrap();
+        let _g = acquire(&l, name, "suspend");
         let (m, d) = self.load(name)?;
         self.pool.invalidate(name);
         let Some(pid) = provider::running_pid(&d) else { bail!("instance is not running") };
+        info!("suspend '{name}': pid {pid}, {} MiB RAM", m.ram_mib);
         if m.unsuspendable() {
             // The apple-gfx device registers a migration blocker and its host-side Vulkan state is not in
             // the VM state stream (P1, logs/r3-p1-*): a GPU instance can only be shut down and cold-booted.
@@ -398,17 +482,23 @@ impl Manager {
         }
         progress("saving VM state");
         let t = Instant::now();
+        // About 1 s per GiB of guest RAM actually in use on an SSD.
+        let t_save = timed!(2_000 + m.ram_mib as u64 * 1_000 / 1024, "suspend '{name}': saving state");
         let stats = match suspend::save(&d.qmp_sock(), &d.migrate_sock(), &d.state()) {
             Ok(s) => s,
             Err(e) => {
+                t_save.cancel();
+                error!("suspend '{name}': save failed after {:.1}s, resuming the VM: {e:#}", t.elapsed().as_secs_f64());
                 // Leave the VM running and usable rather than half-suspended.
                 if let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(5)) { let _ = q.execute("cont", json!({})); }
                 let _ = std::fs::remove_file(d.state().with_extension("part"));
                 bail!("suspend failed, VM left running: {e:#}");
             }
         };
+        drop(t_save);
         let save_s = t.elapsed().as_secs_f64();
         let bytes = stats.bytes;
+        debug!("suspend '{name}': {stats:?}");
         let tq = Instant::now();
         self.quit_qemu(&d, pid);
         let quit_s = tq.elapsed().as_secs_f64();
@@ -418,6 +508,8 @@ impl Manager {
             saved_unix: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs(), bytes,
         };
         std::fs::write(d.state_meta(), serde_json::to_string(&meta)?)?;
+        info!("suspend '{name}': saved {} MB in {save_s:.2}s ({:.0} MB/s), QEMU quit in {quit_s:.2}s",
+            bytes >> 20, (bytes >> 20) as f64 / save_s.max(0.001));
         Ok(json!({"save_s": save_s, "bytes": bytes, "stats": stats, "quit_s": quit_s}))
     }
 
@@ -429,20 +521,28 @@ impl Manager {
             std::thread::sleep(Duration::from_millis(20));
         }
         // `quit` can leave a GPU-rail QEMU alive (round 2); this is our own recorded PID, never a name match.
-        if provider::pid_alive(pid) { provider::kill(pid); }
+        if provider::pid_alive(pid) {
+            warn!("QEMU {pid} ignored `quit` for {:.1}s; killing it", t.elapsed().as_secs_f64());
+            provider::kill(pid);
+        } else {
+            debug!("QEMU {pid} exited {} ms after quit", t.elapsed().as_millis());
+        }
     }
 
     // ------------------------------------------------------------------ stop
     pub fn shutdown(&self, name: &str, progress: Progress) -> Result<Value> {
         let l = self.lock(name);
-        let _g = l.lock().unwrap();
+        let _g = acquire(&l, name, "shutdown");
         let (m, d) = self.load(name)?;
         self.pool.invalidate(name);
         let Some(pid) = provider::running_pid(&d) else { self.drop_state(&d); return Ok(json!({"was_running": false})) };
+        info!("shutdown '{name}': pid {pid}");
         progress("requesting guest shutdown");
         let key = d.keys().join("id_ed25519");
         let t = Target { user: &m.user, port: m.ssh_port, key: &key };
-        let _ = ssh::exec(&t, &["sudo".into(), "shutdown".into(), "-h".into(), "now".into()]);
+        if let Err(e) = ssh::exec(&t, &["sudo".into(), "shutdown".into(), "-h".into(), "now".into()]) {
+            debug!("shutdown '{name}': SSH shutdown request failed ({e:#}); relying on the ACPI power button");
+        }
         if let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(3)) { let _ = q.execute("system_powerdown", json!({})); }
         let start = Instant::now();
         let mut clean = false;
@@ -453,6 +553,8 @@ impl Manager {
             } else if !provider::pid_alive(pid) { clean = true; break; }
             std::thread::sleep(Duration::from_millis(500));
         }
+        if clean { info!("shutdown '{name}': guest powered off in {:.1}s", start.elapsed().as_secs_f64()); }
+        else { warn!("shutdown '{name}': guest did not power off within 60s; stopping QEMU anyway (unclean)"); }
         self.quit_qemu(&d, pid);
         self.drop_state(&d);
         let _ = std::fs::remove_file(d.pid());
@@ -461,10 +563,13 @@ impl Manager {
 
     pub fn kill(&self, name: &str) -> Result<Value> {
         let l = self.lock(name);
-        let _g = l.lock().unwrap();
+        let _g = acquire(&l, name, "kill");
         self.pool.invalidate(name);
         let (_, d) = self.load(name)?;
-        if let Some(pid) = provider::running_pid(&d) { provider::kill(pid); }
+        if let Some(pid) = provider::running_pid(&d) {
+            warn!("kill '{name}': killing QEMU {pid} (unsaved guest state is lost)");
+            provider::kill(pid);
+        }
         let _ = std::fs::remove_file(d.pid());
         // A kill leaves a disk the saved state no longer matches.
         self.drop_state(&d);
@@ -502,9 +607,14 @@ impl Manager {
             cancel_reader.store(true, Ordering::Relaxed);
         });
         self.lease(name, 1);
+        // The program name only: arguments can hold anything the user typed.
+        let te = timed!(u64::MAX / 2, "exec '{name}': {} ({} args)", argv[0].split_whitespace().next().unwrap_or(""), argv.len() - 1);
         let result = self.pool.exec(&pool_key, &target, &argv, rx, &cancelled, &mut emit);
         self.lease(name, -1);
+        drop(te);
+        if let Err(e) = &result { warn!("exec '{name}' failed: {e:#}"); }
         let code = result?;
+        debug!("exec '{name}': exit code {code}");
         emit(Response { ok: Some(true), exit_code: Some(code), ..Default::default() })
     }
 
@@ -534,12 +644,14 @@ impl Manager {
                 }
             };
             if idle {
+                info!("'{n}' idle for {} min with no shells or commands attached: suspending", m.idle_minutes);
                 let _ = self.suspend(&n, &mut |_| {});
             }
         }
     }
 
     pub fn gui(&self, name: &str, action: &str) -> Result<Value> {
+        info!("gui '{name}': {action}");
         let (m, d) = self.load(name)?;
         anyhow::ensure!(m.gpu, "instance '{name}' has no GPU profile (create with --gpu)");
         let key = d.keys().join("id_ed25519");
@@ -552,6 +664,70 @@ impl Manager {
             hostinfo::set_vm_window_visible(pid, action == "start");
         }
         Ok(json!({"out": format!("{out}{err}")}))
+    }
+}
+
+impl Manager {
+    /// What this daemon runs with, once at startup: the first thing to read in a bug report.
+    pub fn log_startup(&self) {
+        let q = self.rt.qemu();
+        info!("wsmd {} on {} {}; QEMU {} ({}), accel {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH,
+            q.display(), if q.exists() { "found" } else { "MISSING" }, provider::default_accel());
+        let missing = self.rt.missing();
+        if !missing.is_empty() { warn!("runtime incomplete: missing {missing:?} (wsm doctor)"); }
+        #[cfg(target_os = "linux")]
+        {
+            info!("host: {} physical cores, {} MiB RAM, CPU {:?}", hostinfo::physical_core_count(),
+                hostinfo::total_ram_mib().unwrap_or(0), hostinfo::cpu_vendor());
+            match wsm_core::hypr::instance() {
+                Some(i) => info!("Hyprland session {} (wayland {:?}, {})", i.signature, i.wl_socket, if i.discovered { "found on disk" } else { "inherited" }),
+                None => debug!("no Hyprland session found"),
+            }
+            if let Err(e) = hostinfo::kvm_usable() { warn!("KVM not usable: {e}"); }
+            if hostinfo::kvm_ignore_msrs() == Some(false) { warn!("kvm.ignore_msrs is off: macOS will panic at boot (wsm doctor)"); }
+        }
+        for n in self.list() {
+            match self.load(&n) {
+                Ok((m, d)) => info!("instance '{n}': {}, {} MiB, {} vCPUs, kind {}, gpu {}",
+                    if let Some(pid) = provider::running_pid(&d) { format!("running (pid {pid})") } else if d.state().exists() { "suspended".into() } else { "stopped".into() },
+                    m.ram_mib, m.vcpus, m.kind, m.gpu),
+                Err(e) => warn!("instance '{n}': unreadable manifest: {e:#}"),
+            }
+        }
+    }
+
+    /// Every 15 s, for each running VM: is the host holding it back? Logs a one-line summary at
+    /// debug level, and the problems (vCPUs starved, main thread saturated, guest RAM swapped,
+    /// host memory/CPU/IO pressure) as warnings when they appear, change, or persist for 5 min.
+    #[cfg(target_os = "linux")]
+    pub fn health_loop(&self) {
+        use wsm_core::health;
+        let mut prev: HashMap<String, health::Sample> = HashMap::new();
+        let mut reported: HashMap<String, (Vec<String>, Instant)> = HashMap::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(15));
+            for n in self.list() {
+                let Ok((_, d)) = self.load(&n) else { continue };
+                let Some(pid) = provider::running_pid(&d) else { prev.remove(&n); reported.remove(&n); continue };
+                let Some(now) = health::sample(pid) else { continue };
+                if let Some(p) = prev.get(&n).filter(|p| health::Sample::pid(p) == pid) {
+                    let r = health::compare(p, &now);
+                    debug!("health '{n}': {}", r.summary());
+                    // Compare problems by their first words: the numbers move every sample.
+                    let keys: Vec<String> = r.problems.iter().map(|p| p.split(':').next().unwrap_or(p).chars().filter(|c| !c.is_ascii_digit()).collect()).collect();
+                    let due = match reported.get(&n) {
+                        Some((k, t)) => *k != keys || (!keys.is_empty() && t.elapsed() >= Duration::from_secs(300)),
+                        None => !keys.is_empty(),
+                    };
+                    if due {
+                        if r.problems.is_empty() { info!("health '{n}': back to normal"); }
+                        for p in &r.problems { warn!("health '{n}': {p}"); }
+                        reported.insert(n.clone(), (keys, Instant::now()));
+                    }
+                }
+                prev.insert(n, now);
+            }
+        }
     }
 }
 
@@ -611,12 +787,19 @@ fn sync_clock_when_ready(m: &Manifest, d: &InstanceDirs) {
         let t = Target { user: &user, port, key: &key };
         let start = Instant::now();
         while !ssh::ready(&t) {
-            if start.elapsed() > Duration::from_secs(90) { return; }
+            if start.elapsed() > Duration::from_secs(90) {
+                warn!("clock sync: SSH not ready 90s after resume; the guest clock may be behind");
+                return;
+            }
             std::thread::sleep(Duration::from_millis(250));
         }
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|x| x.as_secs()).unwrap_or(0);
         let cmd = format!("sudo -n /bin/date -u \"$(/bin/date -u -r {now} +%m%d%H%M%Y.%S)\" >/dev/null");
-        let _ = ssh::exec(&t, &[cmd]);
+        match ssh::exec(&t, &[cmd]) {
+            Ok(o) if o.status.success() => debug!("clock sync: guest clock set {:.1}s after resume", start.elapsed().as_secs_f64()),
+            Ok(o) => warn!("clock sync failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
+            Err(e) => warn!("clock sync failed: {e:#}"),
+        }
     });
 }
 
@@ -638,14 +821,19 @@ pub fn newest_base(home: &std::path::Path, gpu: bool) -> Option<PathBuf> {
 /// only; `WSM_PIN=0` turns it off; skipped unless a core is left over for QEMU and the host.
 #[cfg(target_os = "linux")]
 fn pin_vcpus(d: &InstanceDirs, vcpus: usize) {
-    if std::env::var("WSM_PIN").as_deref() == Ok("0") { return; }
-    let Some((plan, rest)) = hostinfo::vcpu_core_plan(&hostinfo::physical_cores(), vcpus) else { return };
-    let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(5)) else { return };
-    let Ok(cpus) = q.execute("query-cpus-fast", json!({})) else { return };
+    if std::env::var("WSM_PIN").as_deref() == Ok("0") { debug!("vCPU pinning off (WSM_PIN=0)"); return; }
+    let cores = hostinfo::physical_cores();
+    let Some((plan, rest)) = hostinfo::vcpu_core_plan(&cores, vcpus) else {
+        info!("vCPU pinning skipped: {vcpus} vCPUs on {} physical cores leaves none for QEMU and the host", cores.len());
+        return;
+    };
+    let Ok(mut q) = Qmp::connect(&d.qmp_sock(), Duration::from_secs(5)) else { warn!("vCPU pinning: QMP unavailable"); return };
+    let Ok(cpus) = q.execute("query-cpus-fast", json!({})) else { warn!("vCPU pinning: query-cpus-fast failed"); return };
+    let failures = std::cell::Cell::new(0u32);
     let taskset = |cores: &str, tid: u64| {
         let mut c = Command::new("taskset");
         c.args(["-pc", cores, &tid.to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let _ = c.status();
+        if !c.status().is_ok_and(|s| s.success()) { failures.set(failures.get() + 1); }
     };
     let vcpu_tids: Vec<u64> = cpus.as_array().into_iter().flatten().filter_map(|c| c["thread-id"].as_u64()).collect();
     for (&tid, cores) in vcpu_tids.iter().zip(&plan) { taskset(cores, tid); }
@@ -653,7 +841,31 @@ fn pin_vcpus(d: &InstanceDirs, vcpus: usize) {
     let Some(&first) = vcpu_tids.first() else { return };
     let Some(pid) = std::fs::read_to_string(format!("/proc/{first}/status")).ok()
         .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Tgid:").and_then(|v| v.trim().parse::<u64>().ok()))) else { return };
+    let mut others = 0;
     for t in std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
-        if let Ok(tid) = t.file_name().to_string_lossy().parse::<u64>() && !vcpu_tids.contains(&tid) { taskset(&rest, tid); }
+        if let Ok(tid) = t.file_name().to_string_lossy().parse::<u64>() && !vcpu_tids.contains(&tid) { taskset(&rest, tid); others += 1; }
     }
+    if failures.get() > 0 {
+        warn!("vCPU pinning: {} taskset calls failed (is util-linux installed?)", failures.get());
+    } else {
+        info!("pinned {} vCPU threads to cores {:?}; {others} QEMU threads to {rest}", vcpu_tids.len(), plan);
+    }
+}
+
+/// Last `n` lines of a log file, for error messages.
+fn tail_file(p: &std::path::Path, n: usize) -> String {
+    let s = std::fs::read_to_string(p).unwrap_or_default();
+    let v: Vec<&str> = s.lines().collect();
+    v[v.len().saturating_sub(n)..].join("\n")
+}
+
+/// Take an instance's operation lock, logging when another operation holds it (a `wsm start` queued
+/// behind a slow suspend looks like a hang otherwise).
+fn acquire<'a>(l: &'a Mutex<()>, name: &str, op: &str) -> std::sync::MutexGuard<'a, ()> {
+    if let Ok(g) = l.try_lock() { return g; }
+    info!("{op} '{name}': waiting for another operation on this instance to finish");
+    let t = timed!(5_000, "{op} '{name}': waiting for the instance lock");
+    let g = l.lock().unwrap_or_else(|p| p.into_inner());
+    drop(t);
+    g
 }

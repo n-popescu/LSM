@@ -1055,6 +1055,7 @@ name = "wsm-builder"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "log",
  "serde",
  "serde_json",
  "sha2",
@@ -1068,6 +1069,7 @@ dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
+ "log",
  "serde",
  "serde_json",
  "wsm-builder",
@@ -1081,6 +1083,7 @@ dependencies = [
  "anyhow",
  "bitflags 2.13.2",
  "jpeg-encoder",
+ "log",
  "rustix",
  "serde",
  "serde_json",
@@ -1088,6 +1091,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
+ "wsm-core",
 ]
 
 [[package]]
@@ -1097,6 +1101,7 @@ dependencies = [
  "anyhow",
  "fatfs",
  "interprocess",
+ "log",
  "plist",
  "serde",
  "serde_json",
@@ -1110,6 +1115,7 @@ name = "wsmd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "log",
  "serde",
  "serde_json",
  "ssh2",

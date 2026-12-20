@@ -53,9 +53,13 @@ pub fn start(name: &str, o: Opts) -> Result<i32> {
     let d = dirs(name)?;
     let pid = provider::running_pid(&d).context("QEMU is not running")?;
     let ws = workspace(&o);
+    log::info!("gui start '{name}': QEMU {pid}, workspace {ws}, fullscreen {}, clipboard {}, hyprland {}", o.fullscreen, o.clipboard, hypr::available());
     let mode = if qemu_has_gtk(pid) {
         if hypr::available() {
+            let t = wsm_core::timed!(2_000, "gui start '{name}': finding QEMU's window");
             let w = hypr::wait_window(pid, Duration::from_secs(10)).context("QEMU's window did not appear")?;
+            drop(t);
+            log::debug!("gui start '{name}': window {} on {} (fullscreen {})", w.address, w.workspace, w.fullscreen);
             anyhow::ensure!(hypr::show(&w, &ws, o.fullscreen), "hyprctl could not move the window");
         }
         "window"
@@ -68,11 +72,12 @@ pub fn start(name: &str, o: Opts) -> Result<i32> {
                 while !sock.exists() && t.elapsed() < Duration::from_secs(10) { std::thread::sleep(Duration::from_millis(50)); }
                 let viewer = ["vncviewer", "xtigervncviewer"].into_iter().find_map(wsm_core::hostinfo::which)
                     .context("no window display and no VNC viewer: install `qemu-ui-gtk` (window, full refresh rate) or `tigervnc`")?;
-                let mut c = Command::new(viewer);
+                let mut c = Command::new(&viewer);
                 // Local socket: raw pixels beat any encoder's CPU cost; full colour, no resizing games.
                 c.arg(&sock).args(["-PreferredEncoding=raw", "-AutoSelect=0", "-FullColor=1", "-RemoteResize=0", "-Shared=1"]);
                 if o.fullscreen && !hypr::available() { c.arg("-FullScreen=1"); }
                 let p = spawn_detached(&mut c)?;
+                log::warn!("gui start '{name}': no QEMU GTK window, using {} over VNC (capped at ~33 fps; install qemu-ui-gtk)", viewer.display());
                 std::fs::write(viewer_pid(&d), p.to_string())?;
                 p
             }
@@ -90,6 +95,7 @@ pub fn start(name: &str, o: Opts) -> Result<i32> {
     if o.clipboard { start_clip_sync(name, &d); }
     auto_tune(name, &d);
     let place = if hypr::available() { format!(" on workspace {ws}") } else { String::new() };
+    log::info!("gui start '{name}': shown ({mode}) in {:.2}s", t0.elapsed().as_secs_f64());
     println!("macOS desktop{place} ({mode}) in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(0)
 }
@@ -100,8 +106,12 @@ pub fn stop(name: &str) -> Result<i32> {
         && qemu_has_gtk(pid) && hypr::available() && let Some(w) = hypr::window_of(pid) {
         hypr::hide(&w);
     }
+    log::info!("gui stop '{name}'");
     for f in [viewer_pid(&d), clip_pid(&d), coherence_pid(&d)].into_iter().chain(linux_pids(&d)) {
-        if let Some(p) = read_pid(&f) { provider::kill(p); }
+        if let Some(p) = read_pid(&f) {
+            log::debug!("gui stop '{name}': stopping {} (pid {p})", f.file_name().unwrap_or_default().to_string_lossy());
+            stop_helper(p);
+        }
         let _ = std::fs::remove_file(f);
     }
     if shown_marker(&d).exists() {
@@ -132,6 +142,9 @@ pub fn apps(name: &str, clipboard: bool) -> Result<i32> {
             .arg("--vnc").arg(d.vnc_sock()).args(["--ssh-port", &m.ssh_port.to_string(), "--user", &m.user]).arg("--key").arg(&key)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).process_group(0).spawn()?;
         std::fs::write(coherence_pid(&d), child.id().to_string())?;
+        log::info!("gui apps '{name}': wsm-coherence started (pid {})", child.id());
+    } else {
+        log::debug!("gui apps '{name}': wsm-coherence already running");
     }
     if !shown_marker(&d).exists() {
         let _ = crate::rpc("lease", name, json!({"delta": 1}));
@@ -156,7 +169,7 @@ pub fn linux_window(name: &str, sel: Option<String>, fps: u32, stop: bool) -> Re
     let d = dirs(name)?;
     if stop {
         for p in linux_pids(&d) {
-            if let Some(pid) = read_pid(&p) { provider::kill(pid); }
+            if let Some(pid) = read_pid(&p) { log::info!("linux-window: stopping stream (pid {pid})"); stop_helper(pid); }
             let _ = std::fs::remove_file(p);
         }
         println!("stopped Linux window streams");
@@ -179,6 +192,7 @@ pub fn linux_window(name: &str, sel: Option<String>, fps: u32, stop: bool) -> Re
     std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
     let (port, token) = line.trim().split_once(' ').context("exporter did not start (see its log)")?;
     std::fs::write(&pidf, child.id().to_string())?;
+    log::info!("linux-window: streaming '{title}' ({class}, {addr}) on port {port} at {fps} fps (pid {})", child.id());
     let url = format!("http://10.0.2.2:{port}/{token}/");
     // Open in the logged-in user's GUI session.
     let open = format!("if sudo -n true 2>/dev/null; then sudo -n launchctl asuser \"$(id -u)\" open -a Safari '{url}'; else open -a Safari '{url}'; fi");
@@ -211,17 +225,25 @@ fn auto_tune(name: &str, d: &InstanceDirs) {
     if marker.exists() || std::env::var_os("WSM_NO_TUNE").is_some() { return; }
     if crate::target_for(name).is_ok_and(|(m, _)| !m.passthrough.is_empty()) { return; }
     let Ok(exe) = std::env::current_exe() else { return };
+    log::info!("'{name}': first desktop use, applying `wsm tune` in the background");
     let _ = spawn_detached(Command::new(exe).args(["--name", name, "tune"]));
+}
+
+/// Our own helper processes (viewer, clipboard bridge, coherence) get SIGTERM, not SIGKILL, so they
+/// can log why they stop and close their sockets.
+fn stop_helper(pid: u32) {
+    let _ = Command::new("kill").arg(pid.to_string()).stderr(Stdio::null()).status();
 }
 
 fn start_clip_sync(name: &str, d: &InstanceDirs) {
     if read_pid(&clip_pid(d)).is_some() { return; }
     if wsm_core::hostinfo::which("wl-paste").is_none() || wsm_core::hostinfo::which("wl-copy").is_none() {
-        eprintln!("wsm: clipboard sync off (install wl-clipboard)");
+        log::warn!("clipboard sync off: install wl-clipboard"); 
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };
     if let Ok(p) = spawn_detached(Command::new(exe).args(["--name", name, "clip", "sync"])) {
+        log::debug!("'{name}': clipboard bridge started (pid {p})");
         let _ = std::fs::write(clip_pid(d), p.to_string());
     }
 }
@@ -246,7 +268,9 @@ impl Guest {
         c
     }
     fn get(&self) -> Option<Vec<u8>> {
+        let t = Instant::now();
         let o = self.cmd("pbpaste").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        if t.elapsed() > Duration::from_secs(1) { log::warn!("slow: clipboard read from macOS took {} ms", t.elapsed().as_millis()); }
         o.status.success().then_some(o.stdout)
     }
     fn set(&self, data: &[u8]) -> bool {
@@ -289,21 +313,35 @@ pub fn clip(name: &str, action: &str) -> Result<i32> {
 /// cheap: the guest read is one round trip on the multiplexed SSH connection.
 fn sync(name: &str, g: &Guest) -> Result<()> {
     let d = dirs(name)?;
+    log::info!("clipboard sync '{name}': started");
     let mut last = host_get().unwrap_or_default();
-    let mut gone = 0;
+    let (mut gone, mut guest_failures) = (0, 0u32);
     loop {
         std::thread::sleep(Duration::from_millis(500));
         if provider::running_pid(&d).is_none() {
             gone += 1;
-            if gone > 20 { return Ok(()); }
+            if gone > 20 { log::info!("clipboard sync '{name}': VM stopped, exiting"); return Ok(()); }
             continue;
         }
         gone = 0;
         if let Some(h) = host_get().filter(|h| h.len() <= CLIP_MAX && *h != last) {
-            if g.set(&h) { last = h; }
+            if g.set(&h) { log::debug!("clipboard: host -> macOS, {} bytes", h.len()); last = h; }
+            else { log::warn!("clipboard: copying {} bytes to macOS failed (pbcopy)", h.len()); }
             continue;
         }
-        if let Some(v) = g.get().filter(|v| !v.is_empty() && v.len() <= CLIP_MAX && *v != last)
-            && host_set(&v) { last = v; }
+        match g.get() {
+            Some(v) => {
+                guest_failures = 0;
+                if !v.is_empty() && v.len() <= CLIP_MAX && v != last {
+                    if host_set(&v) { log::debug!("clipboard: macOS -> host, {} bytes", v.len()); last = v; }
+                    else { log::warn!("clipboard: wl-copy failed ({} bytes)", v.len()); }
+                }
+            }
+            None => {
+                guest_failures += 1;
+                // Every 30 s while it keeps failing: usually no logged-in macOS desktop session.
+                if guest_failures % 60 == 10 { log::warn!("clipboard: reading the macOS clipboard keeps failing ({guest_failures} times); is a user logged in on the desktop?"); }
+            }
+        }
     }
 }

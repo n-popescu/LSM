@@ -31,9 +31,10 @@ impl Hub {
                 match wsm_core::afunix::connect(&sock) {
                     Ok(s) => break s,
                     Err(_) if t.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(50)),
-                    Err(_) => return,
+                    Err(e) => { log::warn!("serial console {} never came up: {e}", sock.display()); return }
                 }
             };
+            log::debug!("serial console connected after {} ms", t.elapsed().as_millis());
             *h.qemu.lock().unwrap() = s.try_clone().ok();
             let mut buf = [0u8; 4096];
             while let Ok(n) = s.read(&mut buf) {
@@ -44,7 +45,9 @@ impl Hub {
                 if let Some(f) = timed.as_mut() {
                     for &b in &buf[..n] {
                         if b == b'\n' {
-                            let _ = writeln!(f, "[{:8.3}] {}", t.elapsed().as_secs_f64(), String::from_utf8_lossy(&line).trim_end());
+                            let text = String::from_utf8_lossy(&line);
+                            let _ = writeln!(f, "[{:8.3}] {}", t.elapsed().as_secs_f64(), text.trim_end());
+                            if guest_trouble(&text) { log::error!("guest console: {}", text.trim()); }
                             line.clear();
                         } else if line.len() < 4096 {
                             line.push(b);
@@ -60,6 +63,7 @@ impl Hub {
                 h.clients.lock().unwrap().retain_mut(|c| c.write_all(&buf[..n]).is_ok());
             }
             *h.qemu.lock().unwrap() = None;
+            log::debug!("serial console closed after {}", wsm_core::logging::human(t.elapsed()));
         });
         hub
     }
@@ -91,5 +95,20 @@ impl Hub {
                 None => break,
             }
         }
+    }
+}
+
+/// Lines on the guest console that mean macOS is in trouble (kernel panic, watchdog, OOM kills).
+fn guest_trouble(line: &str) -> bool {
+    const MARKS: [&str; 6] = ["panic(cpu", "Kernel trap at", "Debugger called: <panic>", "watchdog timeout", "low swap: killing", "jetsam: killing"];
+    MARKS.iter().any(|m| line.contains(m))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn spots_guest_panics() {
+        assert!(super::guest_trouble("panic(cpu 2 caller 0xffffff8012345678): Kernel trap at 0x0"));
+        assert!(!super::guest_trouble("login: dev"));
     }
 }

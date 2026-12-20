@@ -21,6 +21,9 @@ struct Cli {
     /// Instance name
     #[arg(long, short = 'n', global = true, default_value = "default")]
     name: String,
+    /// Show more on the terminal: -v info, -vv debug (everything is always in ~/.local/share/wsm/logs/wsm.log)
+    #[arg(long, short = 'v', global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -236,20 +239,27 @@ fn main() {
     let code = match run() {
         Ok(c) => c,
         Err(e) => {
+            log::debug!("command failed: {e:#}");
             eprintln!("wsm: {e:#}");
             1
         }
     };
+    log::logger().flush();
     std::process::exit(code);
 }
 
-fn progress(m: &str) { eprintln!("wsm: {m}"); }
+fn progress(m: &str) { log::debug!("progress: {m}"); eprintln!("wsm: {m}"); }
 
 fn rpc(cmd: &str, name: &str, args: Value) -> Result<Value> {
     let home = paths::home()?;
     let info = daemon::ensure(&home)?;
+    let t = Instant::now();
     let r = wsm_core::proto::call(&info, cmd, name, args, progress)?;
-    if r.ok == Some(true) { Ok(r.data) } else { bail!("{}", r.msg) }
+    log::debug!("rpc {cmd} '{name}': {} in {}", if r.ok == Some(true) { "ok" } else { "error" }, wsm_core::logging::human(t.elapsed()));
+    if r.ok == Some(true) { Ok(r.data) } else {
+        log::debug!("rpc {cmd} '{name}' failed: {}", r.msg);
+        bail!("{}", r.msg)
+    }
 }
 
 fn target_for(name: &str) -> Result<(Manifest, PathBuf)> {
@@ -265,6 +275,8 @@ fn ensure_running(name: &str, wait_ssh: bool) -> Result<Value> {
 
 fn run() -> Result<i32> {
     let cli = Cli::parse();
+    wsm_core::logging::init(paths::home().ok().as_deref(), wsm_core::logging::Config {
+        component: "wsm", stderr_default: log::LevelFilter::Warn, verbose: cli.verbose });
     let name = cli.name.as_str();
     match cli.cmd.unwrap_or(Cmd::Shell { serial: false, ssh: false }) {
         Cmd::Shell { serial, ssh: ssh_only } => shell(name, serial, ssh_only),
@@ -566,18 +578,18 @@ fn base(b: BaseCmd) -> Result<i32> {
             }
         }
         BaseCmd::BuildLite { iso, extras } => {
-            let (b, d) = wsm_builder::build::run_lite(&home, &rt, &iso, extras.as_deref(), &mut |m| eprintln!("wsm: {m}"))?;
+            let (b, d) = wsm_builder::build::run_lite(&home, &rt, &iso, extras.as_deref(), &mut |m| progress(m))?;
             println!("built {}
 built {}", b.display(), d.display());
         }
         BaseCmd::LiteData { base, extras } => {
-            let d = wsm_builder::build::run_lite_data(&home, &rt, &base, &extras, &mut |m| eprintln!("wsm: {m}"))?;
+            let d = wsm_builder::build::run_lite_data(&home, &rt, &base, &extras, &mut |m| progress(m))?;
             println!("rebuilt {} (previous template kept as .old)", d.display());
         }
         BaseCmd::Build { iso, clt, from_stage, resume_install } => {
             anyhow::ensure!(!resume_install || from_stage == 2, "--resume-install requires --from-stage 2");
             let opts = wsm_builder::build::Opts { iso, clt, from_stage, resume_install };
-            let p = wsm_builder::build::run(&home, &rt, &opts, &mut |m| eprintln!("wsm: {m}"))?;
+            let p = wsm_builder::build::run(&home, &rt, &opts, &mut |m| progress(m))?;
             println!("built {}", p.display());
         }
     }

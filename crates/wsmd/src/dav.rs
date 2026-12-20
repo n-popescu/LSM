@@ -175,7 +175,7 @@ pub fn serve(source: Arc<dyn Source>, token: String) -> Result<Mount> {
             std::thread::spawn(move || {
                 let mut c = Conn { source: s, token: t, fs: None };
                 if let Err(e) = c.run(conn) {
-                    eprintln!("wsmd: dav: {e:#}");
+                    log::warn!("dav: {e:#}");
                 }
             });
         }
@@ -238,7 +238,7 @@ impl Conn {
                 Ok(None) => { if close { return Ok(()); } continue; } // response already streamed
                 Err(e) => {
                     let st = status_of(&e);
-                    if st == 500 { eprintln!("wsmd: dav {} {}: {e:#}", req.method, req.path); }
+                    if st == 500 { log::error!("dav {} {}: {e:#}", req.method, req.path); } else { log::debug!("dav {} {}: {st} {e:#}", req.method, req.path); }
                     Resp::new(st)
                 }
             };

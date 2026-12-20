@@ -17,8 +17,13 @@ mod rfb;
 
 #[cfg(target_os = "linux")]
 fn main() {
+    let export = std::env::args().nth(1).is_some_and(|a| a.starts_with("--export"));
+    wsm_core::logging::init(wsm_core::paths::home().ok().as_deref(), wsm_core::logging::Config {
+        component: if export { "linux-window" } else { "coherence" }, stderr_default: log::LevelFilter::Warn, verbose: 0 });
     if let Err(e) = run() {
+        log::error!("exiting: {e:#}");
         eprintln!("wsm-coherence: {e:#}");
+        log::logger().flush();
         std::process::exit(1);
     }
 }
@@ -53,6 +58,8 @@ fn run() -> anyhow::Result<()> {
         _ => None,
     };
     anyhow::ensure!(ssh.is_some() || fake.is_some(), "give --ssh-port/--user/--key (or --fake for tests)");
+    log::info!("per-app windows: display {}, geometry from {}", vnc.display(),
+        ssh.as_ref().map(|s| format!("SSH port {}", s.port)).unwrap_or_else(|| "--fake".into()));
     app::run(app::Opts { vnc, ssh, fake, dump, stats, exit_after })
 }
 
@@ -80,7 +87,8 @@ fn run_export(args: &[String]) -> anyhow::Result<()> {
     }
     let addr = get("--export").ok_or_else(|| anyhow::anyhow!("--export needs a window address"))?;
     let full = u64::from_str_radix(addr.trim_start_matches("0x"), 16)?;
-    let port = export::serve(token.clone(), title, addr.clone(), shared.clone())?;
+    let port = export::serve(token.clone(), title.clone(), addr.clone(), shared.clone())?;
+    log::info!("exporting window {addr} ('{title}') on 127.0.0.1:{port} at {fps} fps, JPEG quality {quality}");
     println!("{port} {token}");
     std::io::stdout().flush()?;
     // The protocol's handle is the low 32 bits of Hyprland's window address.

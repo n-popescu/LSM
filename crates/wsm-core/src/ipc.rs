@@ -155,6 +155,7 @@ impl Listener {
         let path = std::path::PathBuf::from(name);
         if path.exists() {
             anyhow::ensure!(UnixStream::connect(&path).is_err(), "another wsmd is listening on {name}");
+            log::info!("replacing stale socket {name} (a previous wsmd did not exit cleanly)");
             std::fs::remove_file(&path)?;
         }
         // umask-independent: create under a restrictive mode before anyone can connect.

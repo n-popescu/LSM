@@ -115,6 +115,7 @@ pub fn desktop_display(rt: &Runtime) -> Display {
     if !session { return Display::Vnc; }
     static GTK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let gtk = *GTK.get_or_init(|| {
+        let _t = crate::timed!(2_000, "probing QEMU for the GTK display");
         let o = Command::new(rt.qemu()).args(["-display", "help"]).output();
         o.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "gtk"))
     });
@@ -165,7 +166,9 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     let mut a: Vec<String> = Vec::new();
     let mut p = |s: &str| a.push(s.to_string());
     p("-L"); p(&fwd(&rt.bios_dir()));
-    p("-name"); p(&format!("wsm-{}", m.name));
+    // debug-threads names QEMU's threads ("CPU 0/KVM", ...), so pinning, `wsm doctor` and the health
+    // log can tell vCPUs from the display and I/O threads. Linux only.
+    p("-name"); p(&if cfg!(windows) { format!("wsm-{}", m.name) } else { format!("wsm-{},debug-threads=on", m.name) });
     p("-machine"); p("q35");
     p("-accel"); p(&host_accel(&m.accel));
     // Invariant TSC gives macOS a stable, cheap clocksource (smoother timing), but QEMU refuses to
@@ -341,8 +344,32 @@ pub fn spawn(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) -> Re
         // Own process group: a Ctrl-C in the terminal that started wsmd must not reach QEMU.
         cmd.process_group(0);
     }
-    let child = cmd.spawn().with_context(|| format!("starting {}", rt.qemu().display()))?;
+    let argv = build_argv(m, d, rt, incoming);
+    log::debug!("spawn '{}': {} {}", m.name, rt.qemu().display(), argv.join(" "));
+    log::debug!("spawn '{}': env {:?}", m.name, build_env(m, rt, &d.logs()).iter()
+        .filter(|(k, _)| k != "PATH").map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>());
+    let t = crate::timed!(1_500, "spawn QEMU for '{}'", m.name);
+    let mut child = cmd.spawn().with_context(|| format!("starting {}", rt.qemu().display()))?;
     let pid = child.id();
+    drop(t);
+    log::info!("QEMU for '{}' started: pid {pid}, {} display, {}", m.name,
+        if m.gpu { "apple-gfx".to_string() } else { format!("{:?}", desktop_display(rt)) }, if incoming { "incoming migration" } else { "cold boot" });
+    // Reap QEMU when it exits and say how: a crash otherwise only shows up as "not running" later.
+    {
+        let (name, err_log, t0) = (m.name.clone(), d.logs().join("qemu.err.log"), std::time::Instant::now());
+        let _ = std::thread::Builder::new().name(format!("qemu-{}", m.name)).spawn(move || {
+            let Ok(st) = child.wait() else { return };
+            let up = crate::logging::human(t0.elapsed());
+            if st.success() {
+                log::info!("QEMU for '{name}' (pid {pid}) exited normally after {up}");
+            } else {
+                let tail = std::fs::read_to_string(&err_log).unwrap_or_default();
+                let lines: Vec<&str> = tail.lines().collect();
+                log::warn!("QEMU for '{name}' (pid {pid}) exited with {st} after {up}; qemu.err.log ends:\n{}",
+                    lines[lines.len().saturating_sub(12)..].join("\n"));
+            }
+        });
+    }
     std::fs::write(d.pid(), pid.to_string())?;
     if let Some(created) = process_identity(pid) {
         std::fs::write(d.pid().with_extension("identity"), created.to_string())?;
@@ -350,9 +377,12 @@ pub fn spawn(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) -> Re
     // Linux + Hyprland: park the desktop window on the hidden special workspace before returning, so
     // `wsm gui start` (which shows it) can't race with this.
     #[cfg(unix)]
-    if !m.gpu && desktop_display(rt) == Display::Gtk && crate::hypr::available()
-        && let Some(w) = crate::hypr::wait_window(pid, std::time::Duration::from_secs(5)) {
-        crate::hypr::hide(&w);
+    if !m.gpu && desktop_display(rt) == Display::Gtk && crate::hypr::available() {
+        let t = crate::timed!(2_000, "'{}': QEMU window to appear in Hyprland", m.name);
+        match crate::hypr::wait_window(pid, std::time::Duration::from_secs(5)) {
+            Some(w) => { drop(t); crate::hypr::hide(&w); log::debug!("'{}': desktop window {} parked on {}", m.name, w.address, crate::hypr::HIDDEN) }
+            None => { t.cancel(); log::warn!("'{}': QEMU's window did not appear in Hyprland within 5 s; it may show on the current workspace", m.name) }
+        }
     }
     if m.gpu && cfg!(windows) {
         std::thread::spawn(move || {
@@ -409,13 +439,19 @@ pub fn running_pid(d: &InstanceDirs) -> Option<u32> {
     let pid: u32 = std::fs::read_to_string(d.pid()).ok()?.trim().parse().ok()?;
     if let Ok(recorded) = std::fs::read_to_string(d.pid().with_extension("identity"))
         && process_identity(pid) != recorded.trim().parse::<u64>().ok() {
+            log::debug!("{}: pid {pid} is gone or reused by another process; removing the stale pid file", d.root.display());
             let _ = std::fs::remove_file(d.pid());
             return None;
     }
-    if pid_alive(pid) { Some(pid) } else { let _ = std::fs::remove_file(d.pid()); None }
+    if pid_alive(pid) { Some(pid) } else {
+        log::debug!("{}: QEMU pid {pid} is no longer running; removing the stale pid file", d.root.display());
+        let _ = std::fs::remove_file(d.pid());
+        None
+    }
 }
 
 pub fn kill(pid: u32) {
+    log::warn!("killing QEMU pid {pid}");
     #[cfg(windows)]
     let mut c = { let mut c = Command::new("taskkill"); c.args(["/F", "/PID", &pid.to_string()]); c };
     #[cfg(not(windows))]

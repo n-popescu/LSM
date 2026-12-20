@@ -6,6 +6,8 @@ edition.workspace = true
 # Per-app macOS windows on a Wayland desktop (Linux only).
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
+log.workspace = true
+wsm-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wayland-client = "0.31"

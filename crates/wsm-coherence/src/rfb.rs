@@ -100,7 +100,12 @@ impl Client {
         let writer = Arc::new(Mutex::new(s.try_clone()?));
         let w2 = writer.clone();
         std::thread::spawn(move || {
-            if let Err(e) = reader(s, fb, w2, wake) { eprintln!("wsm-coherence: display stream ended: {e:#}"); std::process::exit(2); }
+            if let Err(e) = reader(s, fb, w2, wake) {
+                log::error!("display stream from QEMU ended: {e:#} (the VM stopped or was suspended)");
+                log::logger().flush();
+                eprintln!("wsm-coherence: display stream ended: {e:#}");
+                std::process::exit(2);
+            }
         });
         Ok(Client { w: writer })
     }

@@ -25,6 +25,7 @@ impl Pool {
     }
 
     fn connect(t: &Target) -> Result<Session> {
+        let _t = wsm_core::timed!(2_000, "SSH connect {}@:{}", t.user, t.port);
         let tcp = TcpStream::connect_timeout(&([127, 0, 0, 1], t.port).into(), Duration::from_secs(8))?;
         tcp.set_nodelay(true)?;
         let mut session = Session::new()?;
@@ -39,11 +40,16 @@ impl Pool {
     pub fn exec(&self, name: &str, t: &Target, argv: &[String], input: mpsc::Receiver<Input>, cancelled: &AtomicBool,
                 mut emit: impl FnMut(Response) -> Result<()>) -> Result<i32> {
         let cached = self.0.lock().unwrap().get_mut(name).and_then(Vec::pop);
+        log::trace!("exec '{name}': {} connection", if cached.is_some() { "pooled" } else { "new" });
         let mut session = match cached { Some(s) => s, None => Self::connect(t)? };
         // Reconnect only before a command is sent. Retrying after exec could run a mutation twice.
         let mut channel = match session.channel_session() {
             Ok(c) => c,
-            Err(_) => { session = Self::connect(t)?; session.channel_session()? }
+            Err(e) => {
+                log::debug!("exec '{name}': pooled SSH connection is dead ({e}); reconnecting");
+                session = Self::connect(t)?;
+                session.channel_session()?
+            }
         };
         channel.exec(&shell_join(argv)).context("starting remote command")?;
         session.set_blocking(false);

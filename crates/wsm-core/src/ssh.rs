@@ -62,7 +62,15 @@ pub fn command(t: &Target, control: Option<&Path>) -> Command {
 pub fn exec(t: &Target, argv: &[String]) -> Result<Output> {
     let mut c = Command::new(ssh_exe("ssh"));
     c.args(common(t, "-p")).arg(format!("{}@127.0.0.1", t.user)).arg(shell_join(argv)).stdin(Stdio::null());
-    hidden(&mut c).output().context("running ssh")
+    // Log the program only: argument lists can hold anything.
+    let what = argv.first().map(|a| a.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default();
+    let tm = crate::timed!(10_000, "ssh {}@:{} {what}", t.user, t.port);
+    let o = hidden(&mut c).output().context("running ssh")?;
+    drop(tm);
+    if !o.status.success() {
+        log::debug!("ssh {what}: exit {:?}: {}", o.status.code(), String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect::<String>());
+    }
+    Ok(o)
 }
 
 /// Run with inherited stdio; returns the remote exit code.
@@ -132,11 +140,15 @@ pub fn ready(t: &Target) -> bool {
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(st)) => return st.success(),
+            Ok(Some(st)) => {
+                if !st.success() { log::trace!("ssh readiness probe on :{} exited {:?}", t.port, st.code()); }
+                return st.success();
+            }
             Ok(None) if start.elapsed() < std::time::Duration::from_secs(8) => {
                 std::thread::sleep(std::time::Duration::from_millis(50))
             }
             _ => {
+                log::debug!("ssh readiness probe on :{} hung for 8 s (sshd up but login stalled); retrying", t.port);
                 let _ = child.kill();
                 let _ = child.wait();
                 return false;

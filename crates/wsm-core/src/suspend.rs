@@ -91,6 +91,7 @@ pub fn save(qmp_sock: &Path, mig_sock: &Path, file: &Path) -> Result<SaveStats> 
         Ok(q) => q,
         Err(e) => { release(&done); return Err(e) }
     };
+    log::debug!("save: stopping vCPUs, streaming state to {}", file.display());
     q.execute("stop", json!({}))?;
     // This QEMU's WHPX backend has no dirty-page tracking, so every sync reports all RAM dirty and
     // precopy never converges. The VM is stopped, so one full pass is the whole state: allow the
@@ -101,17 +102,25 @@ pub fn save(qmp_sock: &Path, mig_sock: &Path, file: &Path) -> Result<SaveStats> 
         return Err(e);
     }
     let t0 = Instant::now();
+    let mut next_note = 5;
     loop {
         let st = q.execute("query-migrate", json!({}))?;
         match st["status"].as_str().unwrap_or("") {
             "completed" => break,
             "failed" | "cancelled" => {
+                log::error!("save: migration {}: {}", st["status"], st["error-desc"]);
                 release(&done);
                 bail!("migration {}: {}", st["status"], st["error-desc"])
             }
             _ => {}
         }
+        if t0.elapsed().as_secs() >= next_note {
+            log::warn!("save: still migrating after {next_note}s ({} MB transferred, {} MB remaining, status {})",
+                st["ram"]["transferred"].as_u64().unwrap_or(0) >> 20, st["ram"]["remaining"].as_u64().unwrap_or(0) >> 20, st["status"]);
+            next_note *= 2;
+        }
         if t0.elapsed() > Duration::from_secs(120) {
+            log::error!("save: migration did not finish within 120 s; cancelling");
             let _ = q.execute("migrate_cancel", json!({}));
             release(&done);
             bail!("migration timeout");
@@ -124,6 +133,8 @@ pub fn save(qmp_sock: &Path, mig_sock: &Path, file: &Path) -> Result<SaveStats> 
     let (bytes, sync_s) = sink.join().map_err(|_| anyhow::anyhow!("sink panicked"))??;
     let drain_s = (t1.elapsed().as_secs_f64() - sync_s).max(0.0);
     std::fs::rename(&tmp, file)?;
+    log::debug!("save: {} MB, migrate {migrate_s:.2}s, drain {drain_s:.2}s, fsync {sync_s:.2}s", bytes >> 20);
+    if sync_s > 3.0 { log::warn!("slow: fsync of the saved state took {sync_s:.1}s (slow or busy disk under the instance directory)"); }
     Ok(SaveStats { bytes, migrate_s, drain_s, sync_s })
 }
 

@@ -90,18 +90,37 @@ impl Ssh {
 
 /// Keep `out` updated with the guest's window list; reconnects if the stream dies.
 pub fn watch(ssh: Ssh, out: Arc<Mutex<Option<Vec<GWin>>>>, wake: impl Fn() + Send + 'static) {
-    std::thread::spawn(move || loop {
-        if let Ok(mut ch) = ssh.command(GUI_SESSION).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
-            if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(GUEST_SCRIPT.as_bytes()); }
-            for line in BufReader::new(ch.stdout.take().unwrap()).lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str::<Vec<GWin>>(&line) {
-                    *out.lock().unwrap() = Some(v);
-                    wake();
+    std::thread::spawn(move || {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let t = std::time::Instant::now();
+            match ssh.command(GUI_SESSION).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+                Ok(mut ch) => {
+                    if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(GUEST_SCRIPT.as_bytes()); }
+                    let mut updates = 0u64;
+                    for line in BufReader::new(ch.stdout.take().unwrap()).lines().map_while(Result::ok) {
+                        match serde_json::from_str::<Vec<GWin>>(&line) {
+                            Ok(v) => {
+                                if updates == 0 { log::info!("window list from macOS: first update after {} ms ({} windows)", t.elapsed().as_millis(), v.len()); }
+                                log::trace!("window list: {} windows", v.len());
+                                updates += 1;
+                                *out.lock().unwrap() = Some(v);
+                                wake();
+                            }
+                            Err(e) => log::debug!("window watcher: unparsable line ({e}): {}", line.chars().take(200).collect::<String>()),
+                        }
+                    }
+                    let mut err = String::new();
+                    if let Some(mut e) = ch.stderr.take() { let _ = std::io::Read::read_to_string(&mut e, &mut err); }
+                    let st = ch.wait();
+                    log::warn!("window watcher stopped after {} ({updates} updates, exit {:?}): {}; reconnecting (attempt {attempt})",
+                        wsm_core::logging::human(t.elapsed()), st.ok().and_then(|s| s.code()), err.trim().chars().take(300).collect::<String>());
                 }
+                Err(e) => log::warn!("window watcher: cannot run ssh: {e}"),
             }
-            let _ = ch.wait();
+            std::thread::sleep(Duration::from_secs(2));
         }
-        std::thread::sleep(Duration::from_secs(2));
     });
 }
 
