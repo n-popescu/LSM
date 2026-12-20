@@ -23,7 +23,8 @@ pub struct MacApp {
 
 /// The guest script: list apps (skipping agents, background-only apps and our Linux stand-ins)
 /// and make a 256 px PNG of each one's icon in `~/.wsm/macicons/<id>.png` when missing or older
-/// than the app: from its `.icns` with sips, else QuickLook (apps with only an asset catalog).
+/// than the app: from its `.icns` with sips, else QuickLook (apps with only an asset catalog), given
+/// 10 s: over SSH it can hang on an app for good.
 pub const SCAN: &str = r#"[ -n "$ZSH_VERSION" ] && setopt null_glob  # zsh (the login shell) fails a glob that matches nothing
 mkdir -p ~/.wsm/macicons && cd ~/.wsm/macicons || exit 1
 T=$(mktemp -d)
@@ -40,7 +41,7 @@ for A in /Applications/*.app /Applications/Utilities/*.app /System/Applications/
     icn=$($PB -c "Print :CFBundleIconFile" "$P" 2>/dev/null)
     case "$icn" in ""|*.icns) ;; *) icn="$icn.icns";; esac
     if [ -n "$icn" ] && [ -f "$A/Contents/Resources/$icn" ]; then sips -s format png -Z 256 "$A/Contents/Resources/$icn" --out "$f" >/dev/null 2>&1; fi
-    if [ ! -s "$f" ] && qlmanage -t -s 256 -o "$T" "$A" >/dev/null 2>&1; then mv "$T/$(basename "$A").png" "$f" 2>/dev/null; fi
+    if [ ! -s "$f" ] && perl -e 'alarm 10; exec @ARGV' qlmanage -t -s 256 -o "$T" "$A" >/dev/null 2>&1; then mv "$T/$(basename "$A").png" "$f" 2>/dev/null; fi
   fi
   s=$(stat -f %z "$f" 2>/dev/null || echo 0)
   dt=$(plutil -extract CFBundleDocumentTypes json -o - "$P" 2>/dev/null | tr -d '\n\t')

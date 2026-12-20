@@ -131,6 +131,9 @@ fn data_dirs() -> Vec<PathBuf> {
 }
 
 /// Every application the host's menus would show, by id (the first data dir wins, as in XDG).
+/// Desktop file ids of wsm's entries for macOS apps (`wsm-macos-<bundle id>`).
+fn is_mac_entry(id: &str) -> bool { id.starts_with("wsm-macos-") }
+
 pub fn catalog() -> Vec<App> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "Hyprland".into());
     let mut seen = HashSet::new();
@@ -148,6 +151,9 @@ pub fn catalog() -> Vec<App> {
                 let rel = path.strip_prefix(&dir).unwrap_or(&path).with_extension("");
                 let id = rel.to_string_lossy().replace('/', "-");
                 if !seen.insert(id.clone()) { continue; }
+                // Our own launcher entries for macOS apps (macapps): not Linux apps, and a stand-in
+                // of one would put "Safari (Linux)" in macOS.
+                if is_mac_entry(&id) { continue; }
                 if let Ok(text) = std::fs::read_to_string(&path) && let Some(a) = parse_desktop(&id, &text, &desktop) {
                     apps.push(a);
                 }
@@ -215,6 +221,10 @@ fn icon_png(app: &App, dir: &Path) -> Option<PathBuf> {
     let out = dir.join(format!("{}.png", app.id));
     if src.extension().is_some_and(|e| e == "png") {
         std::fs::copy(&src, &out).ok()?;
+        // The copy keeps the source's mode, and some icons are read-only (cups): the guest's copy
+        // would be too, and no later upload could replace it.
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o644)).ok()?; }
         return Some(out);
     }
     let ok = if wsm_core::hostinfo::which("rsvg-convert").is_some() {
@@ -381,7 +391,7 @@ pub fn sync(target: &wsm_core::ssh::Target, apps: &[App]) -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("wsm-icons-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let have = wsm_core::ssh::exec(target, &["mkdir -p ~/.wsm/icons ~/Applications/Linux && cat ~/.wsm/apps.list 2>/dev/null; true".into()])?;
+    let have = wsm_core::ssh::exec(target, &["mkdir -p ~/.wsm/icons ~/Applications/Linux && chmod -R u+w ~/.wsm/icons && cat ~/.wsm/apps.list 2>/dev/null; true".into()])?;
     let have: HashMap<String, String> = String::from_utf8_lossy(&have.stdout).lines()
         .filter_map(|l| l.split_once('\t').map(|(id, fp)| (id.to_string(), fp.to_string()))).collect();
     let mut want: Vec<(&App, String)> = Vec::new();
@@ -579,6 +589,7 @@ mod tests {
         let a = parse_desktop("firefox", FIREFOX, "Hyprland").unwrap();
         assert_eq!((a.name.as_str(), a.exec.as_deref(), a.icon.as_deref()), ("Firefox", Some("/usr/lib/firefox/firefox"), Some("firefox")));
         assert!(parse_desktop("x", "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n", "Hyprland").is_none());
+        assert!(is_mac_entry("wsm-macos-com.apple.Safari") && !is_mac_entry("org.wsm.foo"));
         assert!(parse_desktop("x", "[Desktop Entry]\nType=Application\nName=X\nExec=x\nOnlyShowIn=KDE;\n", "Hyprland").is_none());
         assert!(parse_desktop("x", "[Desktop Entry]\nType=Application\nName=X\nExec=x\nOnlyShowIn=KDE;Hyprland;\n", "Hyprland").is_some());
         assert!(parse_desktop("x", "[Desktop Entry]\nType=Link\nName=X\nURL=x\n", "Hyprland").is_none());
