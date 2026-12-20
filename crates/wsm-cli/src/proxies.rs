@@ -27,8 +27,9 @@ use serde_json::{Value, json};
 use wsm_core::hypr;
 use wsm_core::ssh::{self, Target};
 
-/// reims-vgpu's own window (`gpu_window`): in macOS mode it is the desktop, over the guest's
-/// monitor and under every Linux window.
+/// reims-vgpu's own window (`gpu_window`): in macOS mode it is the desktop, tiled alone on the
+/// macOS workspace with no gaps, so it fills the guest's monitor, and Hyprland draws every
+/// floating window (the proxied Linux windows) above it, a click into macOS included.
 pub const DESKTOP_CLASS: &str = "reims-vgpu";
 
 /// What a Linux window loses in macOS mode, so the proxy's title bar meets it edge to edge and
@@ -253,51 +254,39 @@ pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
             let mut sent: HashMap<String, Sent> = HashMap::new();
             let mut generation = 0;
             let mut n = 0u64;
-            let mut desktop: Option<String> = None;
-            let mut lowered: Option<String> = None;
+            let mut away: HashSet<String> = HashSet::new();
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(TICK);
                 n += 1;
-                // reims-vgpu's window is the desktop: Hyprland raises it when clicked, and it goes
-                // back under the Linux windows at once (every tick, so they barely blink).
-                if let Some(desk) = desktop.as_ref() && hypr::active_window().as_deref() == Some(desk.as_str()) && lowered.as_deref() != Some(desk.as_str()) {
-                    hypr::batch_quiet(&[format!("alterzorder bottom,address:{desk}")]);
-                    lowered = Some(desk.clone());
-                } else if desktop.is_some() && hypr::active_window() != desktop {
-                    lowered = None;
-                }
                 if !n.is_multiple_of(3) { continue; }
                 let Some(map) = *sh.map.lock().unwrap() else { continue };
                 // A new bridge session has no proxies yet: send everything again.
                 let g = sh.generation.load(Ordering::SeqCst);
                 if g != generation { sent.clear(); generation = g; }
                 let clients = hypr::clients();
-                // The desktop window: exactly over the monitor, frameless, under the rest.
-                desktop = clients.iter().find(|c| c.class == DESKTOP_CLASS).map(|c| c.address.clone());
+                // The desktop window: tiled alone on a workspace without gaps, frameless.
                 if let Some(d) = clients.iter().find(|c| c.class == DESKTOP_CLASS) {
-                    let (mx, my) = origin;
-                    let (mw, mh) = (size.0.round() as i32, size.1.round() as i32);
                     let mut cmds = Vec::new();
                     if sh.styled.lock().unwrap().insert(d.address.clone()) {
-                        if !d.floating { cmds.push(format!("setfloating address:{}", d.address)); }
+                        hypr::workspace_without_gaps(crate::session::MAC_WS);
                         cmds.extend(look(&d.address, true));
                     }
+                    if d.floating { cmds.push(format!("settiled address:{}", d.address)); }
                     *sh.desktop.lock().unwrap() = Some(d.address.clone());
                     if d.workspace != crate::session::MAC_WS {
                         cmds.push(format!("movetoworkspacesilent name:{},address:{}", crate::session::MAC_WS, d.address));
-                    }
-                    if d.at != (mx, my) || d.size != (mw, mh) {
-                        cmds.push(format!("resizewindowpixel exact {mw} {mh},address:{}", d.address));
-                        cmds.push(format!("movewindowpixel exact {mx} {my},address:{}", d.address));
-                        cmds.push(format!("alterzorder bottom,address:{}", d.address));
                     }
                     if !cmds.is_empty() { hypr::batch_quiet(&cmds); }
                 }
                 // A minimised window back on the macOS workspace (its Dock icon, the launcher) is
                 // restored: its proxy comes out of the Dock too.
+                // Only once it was seen away: minimising is a bridge event first, and Hyprland
+                // moves the window a moment later.
+                for c in clients.iter().filter(|c| c.workspace == MINIMIZED) { away.insert(c.address.clone()); }
                 let mut back = Vec::new();
                 sh.minimized.lock().unwrap().retain(|id| {
-                    let returned = clients.iter().any(|c| &c.address == id && c.workspace == crate::session::MAC_WS);
+                    let returned = away.contains(id) && clients.iter().any(|c| &c.address == id && c.workspace == crate::session::MAC_WS);
+                    if returned { away.remove(id); }
                     if returned { back.push(json!({"op": "front", "id": id})); }
                     !returned
                 });

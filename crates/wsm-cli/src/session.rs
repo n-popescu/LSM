@@ -199,6 +199,8 @@ struct Agent {
     /// they were on), given back in Linux mode.
     parked: Mutex<Vec<(String, String)>>,
     coherence: Mutex<Option<(Child, ChildStdin)>>,
+    /// The person's own values of `MAC_INPUT`'s settings, while macOS mode holds them.
+    saved_input: Mutex<Option<Vec<(String, String)>>>,
     /// macOS mode's proxy windows (`proxies`), dropped in Linux mode.
     proxies: Mutex<Option<crate::proxies::Proxies>>,
     quitting: Mutex<bool>,
@@ -407,6 +409,7 @@ impl Agent {
             }
         }
         *self.mode.lock().unwrap() = want;
+        self.mac_input(want == Mode::MacOs);
         self.start_proxies();
         log::info!("session: {} mode in {} ms", want.name(), t.elapsed().as_millis());
         format!("{} mode", want.name())
@@ -479,6 +482,20 @@ impl Agent {
             }
             (Some("quit"), _) => { *self.quitting.lock().unwrap() = true; "bye".into() }
             _ => format!("error: unknown command {line:?}"),
+        }
+    }
+
+    /// `MAC_INPUT` on (saving the person's values first) or off (giving them back).
+    fn mac_input(&self, on: bool) {
+        if !self.cfg.proxies { return; }
+        let mut saved = self.saved_input.lock().unwrap();
+        if on {
+            if saved.is_none() {
+                *saved = Some(MAC_INPUT.iter().filter_map(|(k, _)| hypr::get_option(k).map(|v| (k.to_string(), v))).collect());
+            }
+            hypr::set_options(&MAC_INPUT.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>());
+        } else if let Some(v) = saved.take() {
+            hypr::set_options(&v);
         }
     }
 
@@ -594,6 +611,15 @@ fn place_notification(addr: &str) {
     hypr::batch(&cmds);
 }
 
+/// Hyprland's input as macOS behaves, for macOS mode: focus on click, not on hover; no cursor
+/// warp when a window is focused (a click on a proxy's title bar would jump the pointer to the
+/// window's middle); no resizing from the edge of a floating window, whose top edge the macOS
+/// title bar above it covers, so a drag there moves the window instead of resizing it.
+const MAC_INPUT: [(&str, &str); 4] = [
+    ("input:follow_mouse", "2"), ("input:float_switch_override_focus", "0"),
+    ("cursor:no_warps", "true"), ("general:resize_on_border", "false"),
+];
+
 fn is_ours(class: &str) -> bool { class.starts_with("wsm.macos.") || class == "qemu" || class == "wsm-coherence" || class == crate::proxies::DESKTOP_CLASS }
 
 fn recent(m: &Mutex<HashMap<String, Instant>>, id: &str, within: Duration) -> bool {
@@ -691,7 +717,7 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     let agent = Arc::new(Agent {
         name: name.to_string(), cfg: cfg.clone(), exe: std::env::current_exe()?,
         target: (m.user.clone(), m.ssh_port, key), gpu: m.gpu,
-        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), parked: Mutex::new(Vec::new()), coherence: Mutex::new(None), proxies: Mutex::new(None), quitting: Mutex::new(false),
+        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), parked: Mutex::new(Vec::new()), coherence: Mutex::new(None), proxies: Mutex::new(None), saved_input: Mutex::new(None), quitting: Mutex::new(false),
         catalog: Mutex::new(if cfg.dock_apps { linuxapps::catalog() } else { Vec::new() }),
         adhoc: Mutex::default(), windows: Mutex::default(), launched: Mutex::default(), host_opened: Mutex::default(), jobs: Mutex::new(None),
     });
@@ -762,7 +788,12 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
             "configreloaded" => {
                 log::info!("session: Hyprland reloaded its config, setting the binds again");
                 agent.apply_binds(*agent.mode.lock().unwrap(), true);
-                if *agent.mode.lock().unwrap() == Mode::MacOs { hypr::batch(&[format!("submap {SUBMAP}")]); }
+                if *agent.mode.lock().unwrap() == Mode::MacOs {
+                    hypr::batch(&[format!("submap {SUBMAP}")]);
+                    // The reload gave the file's values back: these are the person's again.
+                    *agent.saved_input.lock().unwrap() = None;
+                    agent.mac_input(true);
+                }
             }
             "movewindowv2" => {
                 let mut p = data.splitn(3, ',');
@@ -773,6 +804,8 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
         }
     }
     *agent.quitting.lock().unwrap() = true;
+    *agent.proxies.lock().unwrap() = None;
+    agent.mac_input(false);
     let _ = std::fs::remove_file(&ctl);
     if let Some((mut c, stdin)) = agent.coherence.lock().unwrap().take() { drop(stdin); let _ = c.wait(); }
     let _ = std::fs::remove_file(d.root.join("coherence.pid"));

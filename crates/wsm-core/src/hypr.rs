@@ -125,6 +125,50 @@ fn socket_query(req: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect { Legacy, Lua }
 
+/// A setting (`section:key`, as `getoption` names it) as config text: "true", "2", ...
+pub fn get_option(key: &str) -> Option<String> {
+    let v = socket_query(&format!("j/getoption {key}")).and_then(|t| serde_json::from_str::<Value>(&t).ok()).or_else(|| json(&["getoption", key, "-j"]))?;
+    ["bool", "int", "float", "str"].iter().find_map(|t| match &v[*t] {
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    })
+}
+
+/// Settings for the running session (`section:key`, value as config text), not written anywhere:
+/// a config reload gives the file's back.
+pub fn set_options(opts: &[(String, String)]) -> bool {
+    if opts.is_empty() { return true; }
+    match dialect() {
+        Dialect::Lua => {
+            let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+            for (k, v) in opts {
+                let Some((sec, key)) = k.split_once(':') else { continue };
+                let val = if v == "true" || v == "false" || v.parse::<f64>().is_ok() { v.clone() } else { lua_str(v) };
+                match sections.iter_mut().find(|(s, _)| s == sec) {
+                    Some((_, f)) => f.push(format!("{key}={val}")),
+                    None => sections.push((sec.to_string(), vec![format!("{key}={val}")])),
+                }
+            }
+            let body: Vec<String> = sections.iter().map(|(s, f)| format!("{s}={{{}}}", f.join(", "))).collect();
+            hyprctl(&["eval", &format!("hl.config({{{}}})", body.join(", "))]).is_some()
+        }
+        Dialect::Legacy => {
+            let b: Vec<String> = opts.iter().map(|(k, v)| format!("keyword {k} {v}")).collect();
+            hyprctl(&["--batch", &b.join(" ; ")]).is_some()
+        }
+    }
+}
+
+/// No gaps on workspace `name` for this session (a config reload drops the rule).
+pub fn workspace_without_gaps(name: &str) -> bool {
+    match dialect() {
+        Dialect::Lua => hyprctl(&["eval", &format!("hl.workspace_rule({{workspace={}, gaps_out=0, gaps_in=0}})", lua_str(&format!("name:{name}")))]).is_some(),
+        Dialect::Legacy => hyprctl(&["keyword", "workspace", &format!("name:{name}, gapsin:0, gapsout:0")]).is_some(),
+    }
+}
+
 /// The session's dialect, asked once per Hyprland instance: only a Lua config answers `eval`.
 pub fn dialect() -> Dialect {
     static CACHE: std::sync::Mutex<Option<(String, Dialect)>> = std::sync::Mutex::new(None);
