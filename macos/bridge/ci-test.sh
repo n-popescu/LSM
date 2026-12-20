@@ -19,7 +19,8 @@ test "$(wc -l < "$work/stream.txt")" -ge 2 || { echo "the window list did not up
 
 echo "== view"
 sips -s format jpeg -z 240 320 /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns --out "$work/f.jpg" >/dev/null
-python3 "$here/fake-exporter.py" "$work/f.jpg" "$work/posts.log" > "$work/port" &
+sips -s format png -z 44 44 /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns --out "$work/i.png" >/dev/null
+python3 "$here/fake-exporter.py" "$work/f.jpg" "$work/posts.log" "$work/i.png" > "$work/port" &
 srv=$!
 sleep 1
 port=$(cat "$work/port")
@@ -34,5 +35,20 @@ python3 -c "import json,sys; w=json.load(open(sys.argv[1])); m=[x for x in w if 
 grep -q '"key": *"a"' "$work/posts.log" && grep -q '"meta": *true' "$work/posts.log" || { echo "Cmd+A did not reach the exporter"; exit 1; }
 grep -q '"key": *"Enter"' "$work/posts.log" || { echo "Return did not reach the exporter"; exit 1; }
 screencapture -x "$work/../bridge-view.png" || true
-kill $v $srv 2>/dev/null || true
+kill $v 2>/dev/null || true
+
+echo "== tray"
+"$bin" tray --url "http://127.0.0.1:$port/tok/" --selftest 2> "$work/tray.log" &
+tr=$!
+sleep 5
+"$bin" tray --url "http://127.0.0.1:$port/tok/" 2> "$work/tray2.log" || true
+"$bin" windows --once > "$work/w3.json"
+kill $tr 2>/dev/null || true
+cat "$work/tray.log" "$work/tray2.log"
+echo "posts:"; cat "$work/posts.log"
+grep -q "tray 2 items: steam image 18, nm text" "$work/tray.log" || { echo "tray items missing or without the icon"; exit 1; }
+grep -q "GET /tok/tray/steam?p=1" "$work/posts.log" || { echo "the tray menu click did not reach the host"; exit 1; }
+grep -q "already running" "$work/tray2.log" || { echo "a second tray instance did not step aside"; exit 1; }
+python3 -c "import json,sys; w=json.load(open(sys.argv[1])); print('status items:', [x for x in w if x['owner']=='WSM Bridge'])" "$work/w3.json"
+kill $srv 2>/dev/null || true
 echo "bridge OK"

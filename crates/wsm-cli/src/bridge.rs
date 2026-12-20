@@ -30,8 +30,9 @@ echo "bridge {version} installed"
 "#)
 }
 
-/// Install or update the bridge in the guest. Cheap when it is current (one round trip).
-pub fn ensure(t: &Target) -> Result<()> {
+/// Install or update the bridge in the guest. Cheap when it is current (one round trip). True when
+/// this call installed it (programs already running in the guest still use the old way).
+pub fn ensure(t: &Target) -> Result<bool> {
     let mut c = ssh::command(t, None);
     c.arg(install_script(version())).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut ch = c.spawn().context("running ssh")?;
@@ -39,8 +40,9 @@ pub fn ensure(t: &Target) -> Result<()> {
     if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(ZIP); }
     let o = ch.wait_with_output()?;
     anyhow::ensure!(o.status.success(), "installing the WSM Bridge: {}", String::from_utf8_lossy(&o.stderr).trim());
-    log::info!("bridge: {}", String::from_utf8_lossy(&o.stdout).trim());
-    Ok(())
+    let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    log::info!("bridge: {out}");
+    Ok(out.ends_with(" installed"))
 }
 
 /// Open a Linux window's stream as a native macOS window; falls back to Safari without the bridge.

@@ -1,7 +1,9 @@
-//! Linux tray icons in the macOS menu bar (experimental). The host's StatusNotifierItems (what
-//! Waybar's tray shows: Steam, Discord, nm-applet, ...) and their menus (dbusmenu) are read with
-//! `busctl`; the bridge serves them as text, and a small menu bar app in the guest
-//! (`~/Applications/Linux/.Linux Tray.app`) shows a "Linux" menu with one submenu per tray icon.
+//! Linux tray icons in the macOS menu bar. The host's StatusNotifierItems (what Waybar's tray
+//! shows: Steam, Discord, nm-applet, ...), their icons and their menus (dbusmenu) are read with
+//! `busctl`; the app bridge serves them (`tray/list`, `trayicon/<id>` as PNG). In the guest the WSM
+//! Bridge app (`wsmbridge tray`) gives each one its own menu bar icon with its real image and menu.
+//! Without the bridge, a JXA menu bar app (`~/Applications/Linux/.Linux Tray.app`) shows one
+//! text-only "Linux" menu with a submenu per tray icon.
 //! The other way needs nothing: macOS's own menu bar extras are part of the menu bar, which Linux
 //! mode shows as a window.
 use serde_json::Value;
@@ -64,7 +66,158 @@ fn menu(service: &str, path: &str) -> Vec<Entry> {
 
 fn clean(s: &str) -> String { s.replace(['\t', '\n'], " ") }
 
-/// `item<TAB>id<TAB>title` lines, each followed by its `menu<TAB>id<TAB>entry id<TAB>depth<TAB>label<TAB>1|0` lines.
+// ------------------------------------------------------------------------------------------ icons
+
+/// Menu bar icons are 22 pt; 44 px covers Retina.
+const ICON_PX: u32 = 44;
+
+/// `IconPixmap` (`a(iiay)`: width, height, ARGB32 in network order) as busctl prints it: the size
+/// closest to 44 px, as RGBA.
+pub fn pick_pixmap(v: &Value) -> Option<(u32, u32, Vec<u8>)> {
+    let best = v.as_array()?.iter().filter_map(|e| {
+        let a = e.as_array()?;
+        let (w, h) = (a.first()?.as_u64()? as u32, a.get(1)?.as_u64()? as u32);
+        let px: Vec<u8> = a.get(2)?.as_array()?.iter().map(|b| b.as_u64().unwrap_or(0) as u8).collect();
+        (w > 0 && h > 0 && px.len() == (w * h * 4) as usize).then_some((w, h, px))
+    }).min_by_key(|(w, _, _)| (*w as i64 - ICON_PX as i64).abs())?;
+    let (w, h, mut px) = best;
+    for p in px.chunks_exact_mut(4) { p.rotate_left(1); } // ARGB -> RGBA
+    Some((w, h, px))
+}
+
+/// A PNG of RGBA pixels, uncompressed (stored deflate blocks): tray icons are a few KB.
+pub fn png_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 { c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }; }
+        }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let c = crc32(&out[start..]);
+        out.extend(c.to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity((w * 4 + 1) as usize * h as usize);
+    for row in rgba.chunks_exact((w * 4) as usize) { raw.push(0); raw.extend(row); }
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, b) in blocks.iter().enumerate() {
+        z.push(u8::from(i + 1 == blocks.len()));
+        z.extend((b.len() as u16).to_le_bytes());
+        z.extend((!(b.len() as u16)).to_le_bytes());
+        z.extend(*b);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw { a = (a + x as u32) % 65521; b = (b + a) % 65521; }
+    z.extend(((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend(w.to_be_bytes());
+    ihdr.extend(h.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// A named icon: the item's own theme path first, then the icon themes (tray icons often live in
+/// `status/` or `panel/`, not `apps/`).
+fn find_tray_icon(name: &str, theme_path: Option<&str>) -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    if Path::new(name).is_absolute() { return Path::new(name).exists().then(|| PathBuf::from(name)); }
+    if let Some(tp) = theme_path.filter(|t| !t.is_empty()) {
+        for ext in ["png", "svg"] {
+            let f = Path::new(tp).join(format!("{name}.{ext}"));
+            if f.exists() { return Some(f); }
+        }
+        for size in ["48x48", "64x64", "32x32", "scalable", "24x24", "22x22", "128x128"] {
+            for cat in ["apps", "status", "panel"] {
+                for ext in ["png", "svg"] {
+                    let f = Path::new(tp).join("hicolor").join(size).join(cat).join(format!("{name}.{ext}"));
+                    if f.exists() { return Some(f); }
+                }
+            }
+        }
+    }
+    let mut roots: Vec<PathBuf> = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".icons")).into_iter().collect();
+    roots.extend(std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into()).split(':').map(|d| Path::new(d).join("icons")));
+    for root in &roots {
+        for theme in ["hicolor", "Papirus", "Papirus-Dark", "breeze", "breeze-dark", "Adwaita"] {
+            for size in ["48x48", "64x64", "scalable", "32x32", "24x24", "22x22", "symbolic"] {
+                for cat in ["status", "panel", "apps"] {
+                    for ext in ["png", "svg"] {
+                        let f = root.join(theme).join(size).join(cat).join(format!("{name}.{ext}"));
+                        if f.exists() { return Some(f); }
+                    }
+                }
+            }
+        }
+    }
+    crate::linuxapps::find_icon(name)
+}
+
+/// An icon file as a 44 px PNG (SVG through rsvg-convert or ImageMagick).
+fn file_png(f: &std::path::Path) -> Option<Vec<u8>> {
+    if f.extension().is_some_and(|e| e == "png") { return std::fs::read(f).ok(); }
+    let px = ICON_PX.to_string();
+    let o = if wsm_core::hostinfo::which("rsvg-convert").is_some() {
+        Command::new("rsvg-convert").args(["-w", &px, "-h", &px]).arg(f).output().ok()?
+    } else {
+        let m = ["magick", "convert"].into_iter().find_map(wsm_core::hostinfo::which)?;
+        Command::new(m).args(["-background", "none", "-resize", &format!("{px}x{px}")]).arg(f).arg("png:-").output().ok()?
+    };
+    (o.status.success() && o.stdout.starts_with(b"\x89PNG")).then_some(o.stdout)
+}
+
+/// FNV-1a, as a short hex tag that changes with the icon.
+fn tag(b: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &x in b { h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3); }
+    format!("{h:016x}")
+}
+
+/// Icons by item id: (what they were made from, PNG, tag). Rebuilt only when the source changes.
+fn icon_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, Vec<u8>, String)>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (String, Vec<u8>, String)>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The item's icon tag (empty without one), filling the cache.
+fn icon_tag(id: &str, svc: &str, path: &str) -> String {
+    let p = |k: &str| prop(svc, path, "org.kde.StatusNotifierItem", k);
+    let name = p("IconName").and_then(|v| v.as_str().map(str::to_string)).filter(|n| !n.is_empty());
+    let (source, make): (String, Box<dyn Fn() -> Option<Vec<u8>>>) = match name {
+        Some(n) => {
+            let tp = p("IconThemePath").and_then(|v| v.as_str().map(str::to_string));
+            (format!("name:{n}:{}", tp.clone().unwrap_or_default()), Box::new(move || find_tray_icon(&n, tp.as_deref()).and_then(|f| file_png(&f))))
+        }
+        None => {
+            let Some(v) = p("IconPixmap") else { return String::new() };
+            let pm = pick_pixmap(&v);
+            (format!("pixmap:{}", tag(v.to_string().as_bytes())), Box::new(move || pm.as_ref().map(|(w, h, px)| png_rgba(*w, *h, px))))
+        }
+    };
+    let mut c = icon_cache().lock().unwrap();
+    if let Some((s, _, t)) = c.get(id) && *s == source { return t.clone(); }
+    let png = make().unwrap_or_default();
+    let t = if png.is_empty() { String::new() } else { tag(&png) };
+    c.insert(id.to_string(), (source, png, t.clone()));
+    t
+}
+
+/// `trayicon/<id>`: the PNG the last list described.
+pub fn icon_png(id: &str) -> Option<Vec<u8>> {
+    icon_cache().lock().unwrap().get(id).map(|(_, p, _)| p.clone()).filter(|p| !p.is_empty())
+}
+
+/// `item<TAB>id<TAB>title<TAB>icon tag` lines, each followed by its `menu<TAB>id<TAB>entry id<TAB>depth<TAB>label<TAB>1|0` lines.
 pub fn list() -> String {
     let mut out = String::new();
     for it in items() {
@@ -72,7 +225,7 @@ pub fn list() -> String {
         let s = |k: &str| prop(&svc, &path, "org.kde.StatusNotifierItem", k).and_then(|v| v.as_str().map(str::to_string)).filter(|t| !t.is_empty());
         let title = s("Title").or_else(|| s("Id")).unwrap_or_else(|| svc.clone());
         let id = item_id(&it);
-        out.push_str(&format!("item\t{id}\t{}\n", clean(&title)));
+        out.push_str(&format!("item\t{id}\t{}\t{}\n", clean(&title), icon_tag(&id, &svc, &path)));
         for e in menu(&svc, &path) {
             out.push_str(&format!("menu\t{id}\t{}\t{}\t{}\t{}\n", e.id, e.depth, clean(&e.label), if e.enabled { 1 } else { 0 }));
         }
@@ -151,6 +304,18 @@ function run() { target = $.WSMTrayTarget.alloc.init; refresh(); }
 function idle() { refresh(); return 5; }
 "#;
 
+/// Guest script with the WSM Bridge: retire the JXA applet and run `wsmbridge tray` (one instance;
+/// a new URL restarts it).
+pub fn bridge_script(url: &str) -> String {
+    let open = crate::linuxapps::gui_open(&format!("-n -g -a {} --args tray --url {}", crate::bridge::APP, crate::linuxapps::sq(url)));
+    format!(r#"pkill -f "Linux Tray.app/Contents/MacOS" 2>/dev/null
+if [ "$(cat ~/.wsm/tray.url 2>/dev/null)" != {u} ]; then pkill -f "wsmbridge tray" 2>/dev/null; sleep 0.3; fi
+mkdir -p ~/.wsm && printf %s {u} > ~/.wsm/tray.url
+pgrep -f "wsmbridge tray" >/dev/null || {open}
+echo "tray: WSM Bridge"
+"#, u = crate::linuxapps::sq(url))
+}
+
 /// Guest script: build the menu bar app once (rebuilt when the applet source changes) and start it.
 pub fn install_script() -> String {
     let fp = format!("{:x}", APPLET.len() * 31 + APPLET.bytes().map(|b| b as usize).sum::<usize>());
@@ -199,6 +364,26 @@ mod tests {
             Entry { depth: 1, id: 4, label: "Status".into(), enabled: true },
             Entry { depth: 2, id: 5, label: "Away_now".into(), enabled: false },
         ]);
+    }
+
+    #[test]
+    fn icons() {
+        // 2x1 ARGB: opaque red, half-transparent blue; plus a 64 px candidate that loses to 44.
+        let v: Value = serde_json::from_str(r#"[[2,1,[255,255,0,0,128,0,0,255]],[64,64,[1,2,3]]]"#).unwrap();
+        let (w, h, px) = pick_pixmap(&v).unwrap();
+        assert_eq!((w, h, px), (2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128]));
+        let png = png_rgba(2, 1, &[255, 0, 0, 255, 0, 0, 255, 128]);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]), "IEND CRC");
+        // Python's zlib and a PNG reader agree, when there is one.
+        if let Ok(o) = Command::new("python3").args(["-c", "import sys,zlib,struct;d=sys.stdin.buffer.read();i=d.index(b'IDAT');n=struct.unpack('>I',d[i-4:i])[0];r=zlib.decompress(d[i+4:i+4+n]);print(r.hex())"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().and_then(|mut c| { use std::io::Write; c.stdin.take().unwrap().write_all(&png)?; c.wait_with_output() }) {
+            if o.status.success() { assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "00ff0000ff0000ff80"); }
+        }
+        assert_eq!(tag(b"a").len(), 16);
+        let s = bridge_script("http://10.0.2.2:5/t/");
+        assert!(Command::new("sh").args(["-n", "-c", &s]).status().unwrap().success(), "{s}");
+        assert!(s.contains("--args tray --url 'http://10.0.2.2:5/t/'"), "{s}");
     }
 
     #[test]

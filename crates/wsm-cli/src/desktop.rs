@@ -217,7 +217,7 @@ pub fn linux_window(name: &str, sel: Option<String>, fps: u32, stop: bool) -> Re
     let url = format!("http://10.0.2.2:{port}/{token}/");
     let (m, key) = crate::target_for(name)?;
     let t = wsm_core::ssh::Target { user: &m.user, port: m.ssh_port, key: &key };
-    let native = match crate::bridge::ensure(&t) { Ok(()) => true, Err(e) => { log::warn!("linux-window: {e:#}; using Safari"); false } };
+    let native = match crate::bridge::ensure(&t) { Ok(_) => true, Err(e) => { log::warn!("linux-window: {e:#}; using Safari"); false } };
     // Opens in the logged-in user's GUI session.
     crate::pooled_exec(name, vec![crate::bridge::view_command(&url, &format!("{title} (Linux)"))], false)?;
     if native { println!("'{title}' ({class}) is a macOS window now; type in it, resize or close it there. `wsm linux-window --stop` ends it."); }

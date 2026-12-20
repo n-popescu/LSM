@@ -239,6 +239,14 @@ impl Agent {
         Ok(())
     }
 
+    /// Stop wsm-coherence; the supervisor starts it again (in the current mode) within 2 s.
+    fn restart_coherence(&self) {
+        if let Some((c, _)) = self.coherence.lock().unwrap().as_mut() {
+            log::info!("session: restarting wsm-coherence (pid {}) to use the WSM Bridge", c.id());
+            let _ = c.kill();
+        }
+    }
+
     /// Restart wsm-coherence if it dies (VM resumed with a new display socket, a crash).
     fn supervise(self: &Arc<Self>) {
         let me = self.clone();
@@ -388,7 +396,14 @@ impl Agent {
                     if let Err(e) = crate::ensure_running(&self.name, true) { log::warn!("session: SSH did not come up: {e:#}"); continue; }
                     let script = format!("mkdir -p ~/.wsm && umask 077 && printf '%s %s\\n' {port} {} > ~/.wsm/bridge", linuxapps::sq(&token));
                     if let Err(e) = wsm_core::ssh::exec(&t, &[script]) { log::warn!("session: writing ~/.wsm/bridge: {e:#}"); }
-                    if let Err(e) = crate::bridge::ensure(&t) { log::warn!("session: {e:#} (coherence uses the JXA window list, Linux windows open in Safari)"); }
+                    let bridge = match crate::bridge::ensure(&t) {
+                        Ok(fresh) => {
+                            // wsm-coherence chose its window source when it connected: restart it onto the bridge.
+                            if fresh { self.restart_coherence(); }
+                            true
+                        }
+                        Err(e) => { log::warn!("session: {e:#} (coherence uses the JXA window list, the tray a text menu, Linux windows Safari)"); false }
+                    };
                     match wsm_core::ssh::exec(&t, &[settings::session_script()]) {
                         Ok(o) => for l in String::from_utf8_lossy(&o.stdout).lines() { log::info!("session: {l}"); },
                         Err(e) => log::warn!("session: macOS login/lock settings: {e:#}"),
@@ -396,7 +411,8 @@ impl Agent {
                     if self.cfg.share_folders && let Err(e) = shared::setup(&self.name, &t) { log::warn!("session: shared folders: {e:#}"); }
                     if self.cfg.sync_settings { settings::apply(&self.name, &t); }
                     if self.cfg.tray {
-                        match wsm_core::ssh::exec(&t, &[tray::install_script()]) {
+                        let script = if bridge { tray::bridge_script(&format!("http://10.0.2.2:{port}/{token}/")) } else { tray::install_script() };
+                        match wsm_core::ssh::exec(&t, &[script]) {
                             Ok(o) => for l in String::from_utf8_lossy(&o.stdout).lines() { log::info!("session: {l}"); },
                             Err(e) => log::warn!("session: Linux tray in macOS: {e:#}"),
                         }

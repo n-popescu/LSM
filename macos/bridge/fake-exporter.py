@@ -1,11 +1,27 @@
-# Stands in for wsm-coherence's exporter in CI: serves one JPEG as an MJPEG stream at /tok/stream
-# and appends every POST (key, resize, close) to a log. Prints its port.
+# Stands in for the host in CI: wsm-coherence's exporter (one JPEG as an MJPEG stream at
+# /tok/stream; every POST, i.e. key, resize, close, appended to a log) and the app bridge's tray
+# (tray/list, trayicon/<id>, clicks logged as GET lines). Prints its port.
 import http.server, socketserver, sys, time
 jpeg = open(sys.argv[1], 'rb').read()
 log = sys.argv[2]
+png = open(sys.argv[3], 'rb').read() if len(sys.argv) > 3 else b''
+TRAY = ('item\tsteam\tSteam\tabc123\n'
+        'menu\tsteam\t1\t1\tLibrary\t1\n'
+        'menu\tsteam\t2\t1\t-\t1\n'
+        'menu\tsteam\t4\t1\tStatus\t1\n'
+        'menu\tsteam\t5\t2\tAway\t0\n'
+        'item\tnm\tNetwork\t\n').encode()
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def reply(self, body, ty='text/plain'):
+        self.send_response(200); self.send_header('Content-Type', ty); self.send_header('Content-Length', str(len(body))); self.end_headers()
+        self.wfile.write(body)
     def do_GET(self):
+        if self.path == '/tok/tray/list': return self.reply(TRAY)
+        if self.path == '/tok/trayicon/steam' and png: return self.reply(png, 'image/png')
+        if self.path.startswith('/tok/tray/'):
+            with open(log, 'a') as f: f.write('GET ' + self.path + '\n')
+            return self.reply(b'ok')
         if self.path != '/tok/stream':
             self.send_response(404); self.end_headers(); return
         self.send_response(200)

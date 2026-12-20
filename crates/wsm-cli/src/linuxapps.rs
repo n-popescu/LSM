@@ -532,6 +532,12 @@ pub fn serve(port: u16, token: String, host: std::sync::Arc<dyn Host>) -> Result
                 let mut r = BufReader::new(&s);
                 let mut line = String::new();
                 if r.read_line(&mut line).is_err() { return; }
+                if let Some(("trayicon", id, _)) = parse_request(line.trim(), &token) {
+                    let (code, ty, png) = match crate::tray::icon_png(id) { Some(p) => ("200 OK", "image/png", p), None => ("404 Not Found", "text/plain", Vec::new()) };
+                    let _ = write!(&s, "HTTP/1.0 {code}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                    let _ = (&s).write_all(&png);
+                    return;
+                }
                 let body = match parse_request(line.trim(), &token) {
                     Some(("launch", id, _)) => host.launch(id),
                     Some(("focus", id, _)) => host.focus(id),

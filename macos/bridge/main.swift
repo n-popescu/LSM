@@ -10,6 +10,11 @@
 //       A Linux window as a real macOS window: frames from wsm-coherence's exporter (MJPEG over
 //       HTTP from the host at 10.0.2.2), keys back to it, resize and close sent to Hyprland.
 //       Replaces showing the stream in Safari.
+//   wsmbridge tray [--url URL] [--selftest]
+//       Linux tray icons (Steam, Discord, nm-applet...) in the macOS menu bar: one status item per
+//       icon, with its real image and its menu, from the host's app bridge (tray/list every 2 s,
+//       trayicon/<id> as PNG when its tag changes). Clicks go back as tray/<id>?p=<entry>.
+//       One instance (~/.wsm/tray.lock). Replaces the text-only JXA "Linux" menu.
 //   wsmbridge activate PID      bring an app to the front
 //   wsmbridge version
 //
@@ -326,18 +331,220 @@ final class Viewer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+/// `http://HOST:PORT/TOKEN/` as an HTTP client.
+func httpFrom(_ s: String?) -> HTTP? {
+    guard let s = s, let url = URL(string: s), let host = url.host, let port = url.port else { return nil }
+    var prefix = url.path.isEmpty ? "/" : url.path
+    if !prefix.hasSuffix("/") { prefix += "/" }
+    return HTTP(host: host, port: UInt16(port), prefix: prefix)
+}
+
 func runView(_ args: [String]) -> Never {
-    guard let u = arg("--url", args), let url = URL(string: u), let host = url.host, let port = url.port else {
+    guard let http = httpFrom(arg("--url", args)) else {
         log("view needs --url http://10.0.2.2:PORT/TOKEN/")
         exit(2)
     }
-    var prefix = url.path.isEmpty ? "/" : url.path
-    if !prefix.hasSuffix("/") { prefix += "/" }
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
-    let v = Viewer(http: HTTP(host: host, port: UInt16(port), prefix: prefix), title: arg("--title", args) ?? "Linux",
-                   selftest: args.contains("--selftest"))
+    let v = Viewer(http: http, title: arg("--title", args) ?? "Linux", selftest: args.contains("--selftest"))
     app.delegate = v
+    app.run()
+    exit(0)
+}
+
+// MARK: - tray
+
+extension HTTP {
+    /// A plain GET: the body when the answer is 200, else nil.
+    func get(_ path: String, timeout: Int = 5) -> Data? {
+        guard let fd = connect() else { return nil }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: timeout, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let head = "GET \(prefix)\(path) HTTP/1.0\r\nHost: \(host)\r\nConnection: close\r\n\r\n"
+        guard HTTP.writeAll(fd, Data(head.utf8)) else { return nil }
+        var all = Data()
+        var b = [UInt8](repeating: 0, count: 1 << 16)
+        while true {
+            let n = read(fd, &b, b.count)
+            if n < 0 { return nil }
+            if n == 0 { break }
+            all.append(contentsOf: b[0..<n])
+        }
+        guard let r = all.range(of: Data("\r\n\r\n".utf8)),
+              String(decoding: all.prefix(12), as: UTF8.self).contains(" 200") else { return nil }
+        return all.subdata(in: r.upperBound..<all.endIndex)
+    }
+}
+
+struct TrayEntry { let id: String; let depth: Int; let label: String; let enabled: Bool }
+struct TrayItem { let id: String; let title: String; let icon: String; var menu: [TrayEntry] }
+
+/// `item<TAB>id<TAB>title<TAB>icon tag` lines, each followed by its
+/// `menu<TAB>item id<TAB>entry id<TAB>depth<TAB>label<TAB>1|0` lines (a label of "-" is a separator).
+func parseTray(_ text: String) -> [TrayItem] {
+    var items: [TrayItem] = []
+    for line in text.components(separatedBy: .newlines) where !line.isEmpty {
+        let f = line.components(separatedBy: "\t")
+        if f[0] == "item", f.count >= 3 {
+            items.append(TrayItem(id: f[1], title: f[2], icon: f.count > 3 ? f[3] : "", menu: []))
+        } else if f[0] == "menu", f.count >= 6, let last = items.last, last.id == f[1] {
+            items[items.count - 1].menu.append(TrayEntry(id: f[2], depth: Int(f[3]) ?? 1, label: f[4], enabled: f[5] == "1"))
+        }
+    }
+    return items
+}
+
+final class Tray: NSObject, NSApplicationDelegate {
+    let http: HTTP
+    let selftest: Bool
+    var items: [String: NSStatusItem] = [:]  // main thread
+    var iconTags: [String: String] = [:]     // poll thread
+    var lastText = ""                        // poll thread
+    var applied = 0
+
+    init(http: HTTP, selftest: Bool) {
+        self.http = http
+        self.selftest = selftest
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        Thread.detachNewThread { self.poll() }
+    }
+
+    func poll() {
+        var failures = 0
+        while true {
+            if let d = http.get("tray/list"), let text = String(data: d, encoding: .utf8) {
+                failures = 0
+                if text != lastText {
+                    lastText = text
+                    let list = parseTray(text)
+                    var icons: [String: Data] = [:]
+                    for it in list where !it.icon.isEmpty && iconTags[it.id] != it.icon {
+                        if let png = http.get("trayicon/\(it.id)") {
+                            icons[it.id] = png
+                            iconTags[it.id] = it.icon
+                        } else {
+                            lastText = ""  // try again next time
+                        }
+                    }
+                    let ids = Set(list.map { $0.id })
+                    iconTags = iconTags.filter { ids.contains($0.key) }
+                    DispatchQueue.main.sync { self.apply(list, icons) }
+                }
+            } else {
+                failures += 1
+                // The Linux session is gone (logged out, agent stopped): take the icons away.
+                if failures == 3 {
+                    lastText = ""
+                    iconTags = [:]
+                    DispatchQueue.main.sync { self.apply([], [:]) }
+                }
+            }
+            Thread.sleep(forTimeInterval: selftest ? 0.5 : 2)
+        }
+    }
+
+    func apply(_ list: [TrayItem], _ icons: [String: Data]) {
+        let ids = Set(list.map { $0.id })
+        for (id, si) in Array(items) where !ids.contains(id) {
+            NSStatusBar.system.removeStatusItem(si)
+            items[id] = nil
+        }
+        var summary: [String] = []
+        for it in list {
+            let si = items[it.id] ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            items[it.id] = si
+            if let png = icons[it.id], let img = NSImage(data: png) {
+                img.size = NSSize(width: 18, height: 18)
+                si.button?.image = img
+                si.button?.title = ""
+            } else if si.button?.image == nil {
+                si.button?.title = String(it.title.prefix(14))
+            }
+            si.button?.toolTip = it.title
+            si.menu = buildMenu(it)
+            if let img = si.button?.image { summary.append("\(it.id) image \(Int(img.size.width))") } else { summary.append("\(it.id) text") }
+        }
+        applied += 1
+        log("tray \(list.count) items: " + summary.joined(separator: ", "))
+        if selftest && applied == 1, let first = list.first { selftestClick(first) }
+    }
+
+    func buildMenu(_ it: TrayItem) -> NSMenu {
+        let root = NSMenu()
+        root.autoenablesItems = false
+        let open = NSMenuItem(title: "Open \(it.title)", action: #selector(click(_:)), keyEquivalent: "")
+        open.target = self
+        open.representedObject = "\(it.id)|activate"
+        root.addItem(open)
+        if !it.menu.isEmpty { root.addItem(NSMenuItem.separator()) }
+        var lastAt: [Int: NSMenuItem] = [:]  // the latest entry at each depth: parent of the next level
+        for e in it.menu {
+            let d = max(1, e.depth)
+            var parent = root
+            if d > 1, let p = lastAt[d - 1] {
+                if p.submenu == nil {
+                    let m = NSMenu()
+                    m.autoenablesItems = false
+                    p.submenu = m
+                }
+                parent = p.submenu!
+            }
+            if e.label == "-" {
+                parent.addItem(NSMenuItem.separator())
+                continue
+            }
+            let mi = NSMenuItem(title: e.label, action: #selector(click(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = "\(it.id)|\(e.id)"
+            mi.isEnabled = e.enabled
+            parent.addItem(mi)
+            lastAt[d] = mi
+        }
+        return root
+    }
+
+    @objc func click(_ sender: NSMenuItem) {
+        guard let rep = sender.representedObject as? String else { return }
+        let parts = rep.split(separator: "|", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return }
+        let path = "tray/\(parts[0])?p=\(parts[1])"
+        let http = self.http
+        DispatchQueue.global(qos: .userInitiated).async { _ = http.get(path) }
+    }
+
+    /// CI: click the first real menu entry (after "Open" and the separator) through NSMenu.
+    func selftestClick(_ it: TrayItem) {
+        guard let menu = items[it.id]?.menu else { return }
+        let idx = menu.numberOfItems > 2 ? 2 : 0
+        log("selftest: clicking \(menu.item(at: idx)?.title ?? "?")")
+        menu.performActionForItem(at: idx)
+    }
+}
+
+func runTray(_ args: [String]) -> Never {
+    let home = NSHomeDirectory()
+    var u = arg("--url", args)
+    if u == nil, let c = try? String(contentsOfFile: home + "/.wsm/bridge", encoding: .utf8) {
+        let f = c.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
+        if f.count >= 2 { u = "http://10.0.2.2:\(f[0])/\(f[1])/" }
+    }
+    guard let http = httpFrom(u) else {
+        log("tray needs --url http://10.0.2.2:PORT/TOKEN/ (or ~/.wsm/bridge)")
+        exit(2)
+    }
+    try? FileManager.default.createDirectory(atPath: home + "/.wsm", withIntermediateDirectories: true)
+    let lock = open(home + "/.wsm/tray.lock", O_CREAT | O_RDWR, 0o600)
+    if lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0 {
+        log("tray: already running")
+        exit(0)
+    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let t = Tray(http: http, selftest: args.contains("--selftest"))
+    app.delegate = t
     app.run()
     exit(0)
 }
@@ -348,12 +555,13 @@ let args = Array(CommandLine.arguments.dropFirst())
 switch args.first {
 case "windows": runWindows(args)
 case "view": runView(args)
+case "tray": runTray(args)
 case "activate":
     if let p = args.dropFirst().first.flatMap({ pid_t($0) }), let a = NSRunningApplication(processIdentifier: p) {
         a.activate(options: [.activateAllWindows])
     }
 case "version": print(bridgeVersion)
 default:
-    log("usage: wsmbridge windows|view|activate|version (see the source header)")
+    log("usage: wsmbridge windows|view|tray|activate|version (see the source header)")
     exit(2)
 }
