@@ -197,6 +197,13 @@ enum Cmd {
     /// entry), exit (log out safely), launcher (macOS app launcher)
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Start a Linux app the way wsm hosts them: in the app host, so it is a Hyprland window in
+    /// Linux mode and a macOS window in macOS mode ([session] plain_apps stay plain Hyprland apps).
+    /// What the launcher binds run: `wsm launch -- kitty`
+    Launch {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        cmd: Vec<String>,
+    },
     /// Open a macOS app by name, bundle id or path, optionally with files or URLs (what the macOS
     /// entries in Linux launchers and "Open With" menus run)
     OpenApp {
@@ -307,6 +314,9 @@ enum SessionCmd {
     },
     /// Open the macOS app launcher (macOS mode)
     Launcher,
+    /// Move a Linux app open in Hyprland into a contained window (a real macOS window in macOS
+    /// mode): it quits and starts again inside wsm's app host. CLASS is its window class (`hyprctl clients`)
+    Contain { class: String },
 }
 
 #[derive(Subcommand)]
@@ -498,14 +508,17 @@ fn run() -> Result<i32> {
                 SessionCmd::Start => session::start(&name),
                 SessionCmd::Exit { force } => session::exit(&name, force),
                 SessionCmd::Launcher => session::launcher(),
+                SessionCmd::Contain { class } => session::contain(&class),
             }
         }
+        #[cfg(unix)]
+        Cmd::Launch { cmd } => session::launch(&cmd),
         #[cfg(unix)]
         Cmd::OpenApp { app, files } => macapps::open(&session::instance(name), &app, &files),
         #[cfg(unix)]
         Cmd::Apps { action } => macapps::command(&session::instance(name), &action),
         #[cfg(not(unix))]
-        Cmd::Mode { .. } | Cmd::Session(_) | Cmd::OpenApp { .. } | Cmd::Apps { .. } => bail!("the two-mode desktop session needs Linux with Hyprland"),
+        Cmd::Mode { .. } | Cmd::Session(_) | Cmd::Launch { .. } | Cmd::OpenApp { .. } | Cmd::Apps { .. } => bail!("the two-mode desktop session needs Linux with Hyprland"),
         Cmd::Background { mode } => background(mode),
         Cmd::Resolution { size } => resolution(name, size),
         Cmd::Identity { new } => identity(name, new),

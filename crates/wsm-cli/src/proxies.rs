@@ -186,7 +186,9 @@ pub fn remote_command() -> String {
 }
 
 /// Starts the proxies (the bridge must be installed).
-pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
+/// `overlay`: proxy windows for Linux windows on the macOS workspace; without (contained windows
+/// do that job) only the desktop window is kept in place.
+pub fn start(t: &Target, is_ours: fn(&str) -> bool, overlay: bool) -> Result<Proxies> {
     let (mon_name, origin, size) = hypr::guest_monitor_geometry().context("no guest monitor in Hyprland")?;
     let stop = Arc::new(AtomicBool::new(false));
     let sh = Arc::new(Shared { stdin: Mutex::new(None), child: Mutex::new(None), generation: Default::default(), desktop: Mutex::default(), styled: Mutex::default(), map: Mutex::new(None),
@@ -259,11 +261,8 @@ pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
                 std::thread::sleep(TICK);
                 n += 1;
                 if !n.is_multiple_of(3) { continue; }
-                let Some(map) = *sh.map.lock().unwrap() else { continue };
-                // A new bridge session has no proxies yet: send everything again.
-                let g = sh.generation.load(Ordering::SeqCst);
-                if g != generation { sent.clear(); generation = g; }
                 let clients = hypr::clients();
+                // (Before the bridge says hello: the desktop needs no proxy.)
                 // The desktop window: tiled alone on a workspace without gaps, frameless.
                 if let Some(d) = clients.iter().find(|c| c.class == DESKTOP_CLASS) {
                     let mut cmds = Vec::new();
@@ -278,6 +277,10 @@ pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
                     }
                     if !cmds.is_empty() { hypr::batch_quiet(&cmds); }
                 }
+                let Some(map) = *sh.map.lock().unwrap() else { continue };
+                // A new bridge session has no proxies yet: send everything again.
+                let g = sh.generation.load(Ordering::SeqCst);
+                if g != generation { sent.clear(); generation = g; }
                 // A minimised window back on the macOS workspace (its Dock icon, the launcher) is
                 // restored: its proxy comes out of the Dock too.
                 // Only once it was seen away: minimising is a bridge event first, and Hyprland
@@ -294,6 +297,7 @@ pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
                 // Fullscreen windows (games) get none: a title bar above the screen's top would only
                 // have macOS push the proxy down, and back again.
                 let now: Vec<(String, String, R)> = clients.iter()
+                    .filter(|_| overlay)
                     .filter(|c| !is_ours(&c.class) && c.floating && !c.fullscreen
                         && (c.workspace == crate::session::MAC_WS || (c.workspace == MINIMIZED && minimized.contains(&c.address))))
                     .map(|c| (c.address.clone(), c.title.clone(), map.to_guest(c.at, c.size)))

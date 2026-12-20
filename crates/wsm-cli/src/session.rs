@@ -110,6 +110,31 @@ pub fn launcher() -> Result<i32> {
     Ok(0)
 }
 
+/// `wsm launch -- CMD...`: a Linux app, in the app host (so it can be contained in macOS mode)
+/// unless it is one of `plain_apps`; with no session agent, started as usual.
+pub fn launch(cmd: &[String]) -> Result<i32> {
+    anyhow::ensure!(!cmd.is_empty(), "wsm launch needs a command");
+    let line = cmd.join(" ");
+    match ask(&format!("launch {line}")) {
+        Ok(r) if !r.starts_with("error") => Ok(0),
+        _ => {
+            use std::os::unix::process::CommandExt;
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", &line]).stdin(std::process::Stdio::null()).process_group(0);
+            c.spawn().with_context(|| format!("starting {line}"))?;
+            Ok(0)
+        }
+    }
+}
+
+/// `wsm session contain CLASS`.
+pub fn contain(class: &str) -> Result<i32> {
+    let r = ask(&format!("contain {class}")).context("no session agent (wsm mode macos)")?;
+    if let Some(e) = r.strip_prefix("error: ") { bail!("{e}"); }
+    println!("{r}");
+    Ok(0)
+}
+
 /// The Linux apps a logout would close (Wayland clients die with the compositor), by class.
 fn open_linux_apps() -> Vec<String> {
     let mut v: Vec<String> = hypr::clients().into_iter().filter(|c| !is_ours(&c.class) && !c.class.is_empty() && c.class != NOTIFY_CLASS)
@@ -327,7 +352,15 @@ impl Agent {
         let (toggle, launch) = (self.cfg.toggle_key.trim(), self.cfg.launcher_key.trim());
         let plain = format!("bind {toggle}, exec, {exe} mode toggle");
         let mut binds = Vec::new();
-        if !lua || mode == Mode::Linux { binds.push(plain.clone()); }
+        if !lua || mode == Mode::Linux {
+            binds.push(plain.clone());
+            // The same key opens the Linux app finder in Linux mode, starting apps through `wsm
+            // launch` (into the app host). Hyprland keeps one bind per key and flags, submaps or
+            // not, so the agent sets it here rather than the config beside the macOS one.
+            if lua && self.cfg.contained && let Some(finder) = hosted_finder(&exe) {
+                binds.push(format!("bind {launch}, exec, {finder}"));
+            }
+        }
         if !lua || mode == Mode::MacOs {
             binds.extend([
                 format!("submap {SUBMAP}"),
@@ -347,6 +380,8 @@ impl Agent {
         let t = Instant::now();
         match want {
             Mode::MacOs => {
+                // Contained apps leave Hyprland first (macOS shows them now), remembering where they were.
+                if let Some(c) = self.contained.lock().unwrap().as_ref() { c.on_hyprland(false); }
                 // macOS takes the guest's monitor; with a second one, the windows on the guest
                 // monitor's workspace move there and stay usable.
                 let monitors = hypr::monitors();
@@ -422,7 +457,7 @@ impl Agent {
         *self.mode.lock().unwrap() = want;
         self.mac_input(want == Mode::MacOs);
         self.start_proxies();
-        if let Some(c) = self.contained.lock().unwrap().as_ref() { c.on_hyprland(want == Mode::Linux); }
+        if want == Mode::Linux && let Some(c) = self.contained.lock().unwrap().as_ref() { c.on_hyprland(true); }
         log::info!("session: {} mode in {} ms", want.name(), t.elapsed().as_millis());
         format!("{} mode", want.name())
     }
@@ -492,6 +527,13 @@ impl Agent {
                 self.job(Job::Launcher);
                 "ok".into()
             }
+            (Some("contain"), Some(class)) => self.contain(class),
+            (Some("launch"), Some(_)) => {
+                let cmd = line.trim_start().strip_prefix("launch").unwrap_or("").trim();
+                if self.launch_contained("launcher", cmd) { return "hosted".into(); }
+                hypr::batch(&[format!("exec {cmd}")]);
+                "plain".into()
+            }
             (Some("quit"), _) => { *self.quitting.lock().unwrap() = true; "bye".into() }
             _ => format!("error: unknown command {line:?}"),
         }
@@ -519,9 +561,14 @@ impl Agent {
     }
 
     /// macOS mode's proxy windows, unless they run already or are turned off.
-    /// The app host, in macOS mode (it then stays, whatever the mode, so its apps live on).
+    /// The app host (it runs whatever the mode: its apps are Hyprland windows in Linux mode and
+    /// macOS windows in macOS mode).
     fn start_contained(&self) {
-        if !self.cfg.contained || *self.mode.lock().unwrap() != Mode::MacOs { return; }
+        if !self.cfg.contained { return; }
+        self.start_contained_now();
+    }
+
+    fn start_contained_now(&self) {
         let mut c = self.contained.lock().unwrap();
         if c.as_ref().is_some_and(crate::contained::Contained::alive) { return; }
         *c = None;
@@ -531,14 +578,56 @@ impl Agent {
         }
     }
 
-    /// Run `cmd` in the app host when macOS mode contains Linux windows; false when it does not.
+    /// `wsm session contain CLASS`: an app open in Hyprland starts again in the app host. A running
+    /// Wayland app cannot change compositors, so it is stopped (SIGTERM, as on logout) and started
+    /// from its launcher entry; a single-instance app would otherwise only wake its old instance.
+    fn contain(&self, class: &str) -> String {
+        let clients: Vec<hypr::Client> = hypr::clients().into_iter()
+            .filter(|c| c.class.eq_ignore_ascii_case(class) && !is_ours(&c.class)).collect();
+        let cmd = {
+            let cat = self.catalog.lock().unwrap();
+            match linuxapps::match_class(&cat, class).and_then(|a| a.exec.clone()) {
+                Some(c) => c,
+                None => return format!("error: no launcher entry for {class} (it needs a .desktop file to start again)"),
+            }
+        };
+        self.start_contained_now();
+        if !self.contained.lock().unwrap().as_ref().is_some_and(crate::contained::Contained::alive) {
+            return "error: the app host is not running (wsm logs wsm)".into();
+        }
+        let mut pids: Vec<i64> = clients.iter().map(|c| c.pid).filter(|p| *p > 1).collect();
+        pids.sort();
+        pids.dedup();
+        for p in &pids { let _ = std::process::Command::new("kill").arg(p.to_string()).status(); }
+        let t = Instant::now();
+        while pids.iter().any(|p| Path::new(&format!("/proc/{p}")).exists()) {
+            if t.elapsed() > Duration::from_secs(15) { return format!("error: {class} did not quit within 15 s (pids {pids:?})"); }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let launched = self.contained.lock().unwrap().as_ref().map(|c| c.launch(&cmd));
+        match launched {
+            Some(Ok(())) => {
+                if *self.mode.lock().unwrap() == Mode::Linux && let Some(c) = self.contained.lock().unwrap().as_ref() { c.on_hyprland(true); }
+                log::info!("session: {class} contained ({} window(s) closed in Hyprland): {cmd}", clients.len());
+                format!("{class} starts again contained")
+            }
+            Some(Err(e)) => format!("error: {e:#}"),
+            None => "error: the app host went away".into(),
+        }
+    }
+
+    /// Run `cmd` in the app host, unless it is one of `plain_apps`; false when it does not.
     fn launch_contained(&self, id: &str, cmd: &str) -> bool {
-        if *self.mode.lock().unwrap() != Mode::MacOs { return false; }
+        if !self.cfg.contained || crate::contained::is_plain(cmd, &self.cfg.plain_apps) { return false; }
         self.start_contained();
         let c = self.contained.lock().unwrap();
         let Some(c) = c.as_ref().filter(|c| c.alive()) else { return false };
         match c.launch(cmd) {
-            Ok(()) => { log::info!("session: launching {id} contained: {cmd}"); true }
+            Ok(()) => {
+                if *self.mode.lock().unwrap() == Mode::Linux { c.ensure_view(); }
+                log::info!("session: launching {id} contained: {cmd}");
+                true
+            }
             Err(e) => { log::warn!("session: launching {id} contained: {e:#}"); false }
         }
     }
@@ -552,10 +641,12 @@ impl Agent {
 
     fn start_proxies(&self) {
         self.start_contained();
-        if !self.cfg.proxies || *self.mode.lock().unwrap() != Mode::MacOs { return; }
+        if !(self.cfg.proxies || self.cfg.contained) || *self.mode.lock().unwrap() != Mode::MacOs { return; }
         let mut p = self.proxies.lock().unwrap();
         if p.as_ref().is_some_and(crate::proxies::Proxies::alive) { return; }
-        match crate::proxies::start(&self.t(), is_ours) {
+        // Contained windows replace the overlay (macOS windows lying under Hyprland's); the
+        // desktop window is still kept in place.
+        match crate::proxies::start(&self.t(), is_ours, self.cfg.proxies && !self.cfg.contained) {
             Ok(n) => *p = Some(n),
             Err(e) => log::warn!("session: no proxy windows: {e:#}"),
         }
@@ -670,6 +761,13 @@ const MAC_INPUT: [(&str, &str); 4] = [
     ("input:follow_mouse", "2"), ("input:float_switch_override_focus", "0"),
     ("cursor:no_warps", "true"), ("general:resize_on_border", "false"),
 ];
+
+/// The app finder that starts what it opens through `wsm launch`: HyDE's, or plain rofi.
+fn hosted_finder(exe: &str) -> Option<String> {
+    let run = format!("-run-command '{exe} launch -- {{cmd}}'");
+    let has = |p: &str| std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(p).is_file()));
+    if has("hyde-shell") { Some(format!("hyde-shell rofilaunch d {run}")) } else if has("rofi") { Some(format!("rofi -show drun -show-icons {run}")) } else { None }
+}
 
 static SIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -801,6 +899,7 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     agent.job(Job::Init);
     crate::desktop::start_clip_sync(name, &d);
 
+    agent.start_contained();
     if start_mode == Mode::MacOs { agent.set_mode(Mode::MacOs); }
 
     // Control socket.
@@ -831,7 +930,11 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
         if *agent.quitting.lock().unwrap() || SIGNALLED.load(std::sync::atomic::Ordering::SeqCst) { break; }
         line.clear();
         match r.read_line(&mut line) {
-            Ok(0) => { log::info!("session: Hyprland closed its event socket (session ending)"); break; }
+            Ok(0) => {
+                log::info!("session: Hyprland closed its event socket (session ending)");
+                if let Some(c) = agent.contained.lock().unwrap().as_ref() { c.shutdown(); }
+                break;
+            }
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
             Err(e) => { log::warn!("session: event socket: {e}"); break; }
@@ -841,7 +944,14 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
             "openwindow" => {
                 let mut p = data.splitn(4, ',');
                 if let (Some(a), Some(ws), Some(class), title) = (p.next(), p.next(), p.next(), p.next().unwrap_or("")) {
-                    agent.on_open(format!("0x{a}"), ws, class, title);
+                    let addr = format!("0x{a}");
+                    // A contained app opening a window while macOS shows them: macOS has it; the
+                    // Hyprland one waits out of sight for Linux mode.
+                    if *agent.mode.lock().unwrap() == Mode::MacOs && let Some(c) = agent.contained.lock().unwrap().as_ref()
+                        && c.view_windows().iter().any(|w| w.address == addr) {
+                        hypr::batch(&[format!("movetoworkspacesilent {},address:{addr}", crate::contained::AWAY)]);
+                    }
+                    agent.on_open(addr, ws, class, title);
                 }
             }
             "closewindow" => { agent.windows.lock().unwrap().remove(&format!("0x{data}")); }

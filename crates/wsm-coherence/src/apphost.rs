@@ -665,14 +665,14 @@ fn start_sway(dir: &Path, opts: &Opts) -> Result<(Child, String)> {
     let _ = std::fs::remove_file(&display_file);
     std::fs::write(&config, format!(
         "# Written by wsm-coherence --app-host: Linux apps contained in windows of the other side.\n\
-         xwayland disable\n\
+         xwayland enable\n\
          default_border none\n\
          default_floating_border none\n\
          focus_follows_mouse no\n\
          mouse_warping none\n\
          focus_on_window_activation focus\n\
          output HEADLESS-1 mode --custom 1280x800@60Hz position 0 0\n\
-         exec printf %s \"$WAYLAND_DISPLAY\" > '{}'\n", display_file.display()))?;
+         exec printf '%s %s' \"$WAYLAND_DISPLAY\" \"$DISPLAY\" > '{}'\n", display_file.display()))?;
     // sway ignores a parent-death signal (its file capability clears it at exec), so a watchdog
     // shell stops it when this process's end of its stdin closes, however this process ends.
     let mut c = Command::new("sh");
@@ -684,6 +684,7 @@ fn start_sway(dir: &Path, opts: &Opts) -> Result<(Child, String)> {
     let mut child = c.spawn().with_context(|| format!("starting {} (sway is the app host's compositor)", opts.sway))?;
     let t = Instant::now();
     loop {
+        // "WAYLAND_DISPLAY DISPLAY" (sway's X display for X11 apps, through Xwayland).
         if let Ok(d) = std::fs::read_to_string(&display_file) && !d.is_empty() { return Ok((child, d)); }
         if let Some(s) = child.try_wait()? { bail!("sway exited at start ({s}); see {}", dir.join("sway.log").display()); }
         if t.elapsed() > Duration::from_secs(15) { let _ = child.kill(); bail!("sway did not come up in 15 s"); }
@@ -695,7 +696,8 @@ pub fn run(opts: Opts) -> Result<()> {
     let dir = dir();
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    let (mut sway, display) = start_sway(&dir, &opts)?;
+    let (mut sway, both) = start_sway(&dir, &opts)?;
+    let (display, x_display) = both.split_once(' ').map(|(a, b)| (a.to_string(), b.trim().to_string())).unwrap_or((both.trim().to_string(), String::new()));
     let sock = dir.join("sway.sock");
     let t = Instant::now();
     while !sock.exists() && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(20)); }
@@ -712,7 +714,7 @@ pub fn run(opts: Opts) -> Result<()> {
     let tcp = TcpListener::bind(("127.0.0.1", opts.port))?;
     let port = tcp.local_addr()?.port();
     let info = dir.join("apphost.json");
-    std::fs::write(&info, json!({"port": port, "token": hub.token, "socket": unix_path, "display": display, "sway": sock}).to_string())?;
+    std::fs::write(&info, json!({"pid": std::process::id(), "port": port, "token": hub.token, "socket": unix_path, "display": display, "x_display": x_display, "sway": sock}).to_string())?;
     log::info!("app host: sway pid {} on {display}; viewers on {} and 127.0.0.1:{port}", sway.id(), unix_path.display());
     { let h = hub.clone(); std::thread::Builder::new().name("apphost-unix".into()).spawn(move || {
         for s in unix.incoming().flatten() {
@@ -749,7 +751,9 @@ pub fn launch(argv: &[String]) -> Result<()> {
     let display = info["display"].as_str().context("apphost.json has no display")?;
     let (prog, args) = argv.split_first().context("--app-run needs a command")?;
     let mut c = Command::new(prog);
-    c.args(args).env("WAYLAND_DISPLAY", display).env_remove("DISPLAY").env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+    c.args(args).env("WAYLAND_DISPLAY", display).env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+    match info["x_display"].as_str().filter(|d| !d.is_empty()) { Some(x) => { c.env("DISPLAY", x); } None => { c.env_remove("DISPLAY"); } }
+    c
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: setsid is async-signal-safe.
     unsafe { use std::os::unix::process::CommandExt; c.pre_exec(|| { let _ = rustix::process::setsid(); Ok(()) }); }

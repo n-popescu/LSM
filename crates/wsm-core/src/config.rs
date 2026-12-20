@@ -68,6 +68,9 @@ pub struct Session {
     /// macOS mode: Linux apps started from macOS run in wsm's app host and each window is
     /// contained in a real macOS window (`wsm-coherence --app-host`, `wsmbridge apps`).
     pub contained: bool,
+    /// Apps that stay plain Hyprland apps (not in the app host): part of the program's name, any
+    /// case. GPU-heavy apps belong here: the app host copies every frame once more.
+    pub plain_apps: Vec<String>,
 }
 
 impl Default for Config {
@@ -92,6 +95,7 @@ impl Default for Session {
             swap_ctrl_cmd: false,
             proxies: true,
             contained: true,
+            plain_apps: ["steam", "minecraft", "prismlauncher", "lunar", "gamescope", "lutris", "heroic", "bottles", "wine", "proton", "obs", "blender", "mpv", "vlc", "claude-desktop", "wsm"].iter().map(|s| s.to_string()).collect(),
         }
     }
 }
