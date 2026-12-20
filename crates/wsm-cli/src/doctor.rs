@@ -102,8 +102,54 @@ pub fn run(fix: bool) -> Result<i32> {
         }
     }
 
-    let gpus = hostinfo::gpus();
-    line(!gpus.is_empty(), "GPUs", &if gpus.is_empty() { "none found (lspci from pciutils helps)".into() } else { gpus.join("; ") });
+    // Desktop: how the macOS screen will be shown.
+    if q.exists() {
+        let gtk = std::process::Command::new(&q).args(["-display", "help"]).output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "gtk"));
+        line(gtk, "desktop window", if gtk { "QEMU GTK UI present (redraws at the monitor refresh rate)" }
+            else { "QEMU has no GTK UI: `sudo pacman -S qemu-ui-gtk` (else VNC, capped at ~33 Hz)" });
+    }
+    line(wsm_core::hypr::available(), "Hyprland", if wsm_core::hypr::available() { "hyprctl reachable (workspace placement on)" } else { "not detected (the desktop opens as a normal window)" });
+    if let Some((w, h, hz)) = wsm_core::hypr::focused_monitor() {
+        let (gw, gh) = wsm_core::hypr::guest_resolution(w, h);
+        line(true, "monitor", &format!("{w}x{h}@{hz:.0} -> guest desktop {gw}x{gh}"));
+    }
+    let wl = hostinfo::which("wl-copy").is_some() && hostinfo::which("wl-paste").is_some();
+    line(wl, "clipboard bridge", if wl { "wl-clipboard present" } else { "`sudo pacman -S wl-clipboard` for copy/paste with macOS" });
+    if let Some(mib) = hostinfo::total_ram_mib() {
+        line(mib >= 14 * 1024, "host RAM", &format!("{} GiB (desktop instances default to {} GiB)", mib / 1024, if mib >= 14 * 1024 { 6 } else { 4 }));
+    }
+
+    // GPUs: which could macOS drive natively (passthrough = real-machine graphics)?
+    let pci = hostinfo::pci_gpus();
+    if pci.is_empty() {
+        let gpus = hostinfo::gpus();
+        line(!gpus.is_empty(), "GPUs", &if gpus.is_empty() { "none found".into() } else { gpus.join("; ") });
+    }
+    let mut passthrough_ready = false;
+    for g in &pci {
+        let support = hostinfo::macos_gpu_support(g);
+        let ok = support.starts_with("yes");
+        let drv = g.driver.as_deref().unwrap_or("none");
+        line(ok, &format!("GPU {}", g.addr), &format!("{:04x}:{:04x} driver {drv}, IOMMU group {}; macOS driver: {support}",
+            g.vendor, g.device, g.group.as_deref().unwrap_or("-")));
+        if ok && hostinfo::check_vfio_device(&g.addr).is_ok() { passthrough_ready = true; }
+    }
+    if !pci.iter().any(|g| hostinfo::macos_gpu_support(g).starts_with("yes")) {
+        line(false, "graphics", "no macOS-capable GPU: the desktop is software-rendered (no Metal, choppy animations). \
+            Native speed needs a second GPU macOS supports (RX 5000/6000 except 6400/6500/6700) passed through");
+    } else {
+        let iommu = std::fs::read_dir("/sys/kernel/iommu_groups").is_ok_and(|mut d| d.next().is_some());
+        line(iommu, "IOMMU", if iommu { "enabled" } else { "off: enable SVM + IOMMU in firmware, add amd_iommu=on iommu=pt" });
+        line(passthrough_ready, "passthrough", if passthrough_ready { "a supported GPU is on vfio-pci and accessible: `wsm create --passthrough ADDR`" }
+            else { "supported GPU found but not ready (bind it to vfio-pci; see docs/HYPRLAND.md)" });
+        if let Some(lim) = hostinfo::memlock_limit() {
+            let ok = lim.is_none_or(|b| b >= 8 << 30);
+            line(ok, "memlock limit", &if ok { "sufficient for VFIO".into() } else {
+                format!("{} KiB: VFIO pins all guest RAM; raise it (docs/HYPRLAND.md)", lim.unwrap_or(0) / 1024) });
+        }
+    }
+
     let free = hostinfo::free_disk_gb(&home);
     check(free.is_none_or(|g| g >= 30), "disk", &format!("{} GB free under {} (base 15-20 GB + instances)", free.map(|g| g.to_string()).unwrap_or("?".into()), home.display()));
     let ssh = wsm_core::ssh::ssh_exe("ssh");

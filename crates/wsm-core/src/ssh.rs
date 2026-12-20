@@ -45,6 +45,20 @@ fn common(t: &Target, port_flag: &str) -> Vec<String> {
     ]
 }
 
+/// `ssh user@127.0.0.1` with the instance options. With `control`, connections share one
+/// multiplexed master (OpenSSH ControlMaster), so a repeated short command costs a socket round
+/// trip instead of a key exchange.
+pub fn command(t: &Target, control: Option<&Path>) -> Command {
+    let mut c = Command::new(ssh_exe("ssh"));
+    c.args(common(t, "-p"));
+    if let Some(p) = control {
+        c.args(["-o", "ControlMaster=auto", "-o", &format!("ControlPath={}", p.display()), "-o", "ControlPersist=120"]);
+    }
+    c.arg(format!("{}@127.0.0.1", t.user));
+    hidden(&mut c);
+    c
+}
+
 pub fn exec(t: &Target, argv: &[String]) -> Result<Output> {
     let mut c = Command::new(ssh_exe("ssh"));
     c.args(common(t, "-p")).arg(format!("{}@127.0.0.1", t.user)).arg(shell_join(argv)).stdin(Stdio::null());

@@ -141,9 +141,10 @@ wsm                   # shell
 ## Linux (Arch) support
 
 WSM also runs on Linux with KVM: same CLI and daemon, distribution QEMU/OVMF, Unix-socket transport,
-sshfs for `wsm mount`. Arch package: `cd packaging/arch && makepkg -si`. Headless (core/lite) instances
-only; the GPU profile needs reims-vgpu and stays Windows-only. Setup, differences and tuning:
-[docs/LINUX.md](docs/LINUX.md).
+sshfs for `wsm mount`. Arch package: `cd packaging/arch && makepkg -si`. The macOS desktop opens on its
+own Hyprland workspace (`wsm gui start`), with a two-way clipboard. It is software-rendered unless a
+macOS-supported AMD GPU is passed through (`wsm create --passthrough`). Setup, differences and tuning:
+[docs/LINUX.md](docs/LINUX.md), [docs/HYPRLAND.md](docs/HYPRLAND.md).
 
 ## Commands
 

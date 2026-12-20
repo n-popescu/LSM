@@ -8,13 +8,16 @@ pkgdesc="Run macOS (x86-64) in a suspendable KVM virtual machine: one command to
 arch=('x86_64')
 url="https://github.com/n-popescu/LSM"
 license=('MIT')
-depends=('qemu-system-x86' 'qemu-img' 'edk2-ovmf' 'openssh' 'gcc-libs' 'glibc')
+depends=('qemu-system-x86' 'qemu-img' 'qemu-ui-gtk' 'edk2-ovmf' 'openssh' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'perl' 'make')
 optdepends=(
   '7zip: wsm base build / build-lite (reads the installer ISO)'
   'sshfs: wsm mount (guest home as a local directory)'
   'curl: wsm base import from a URL'
   'pciutils: GPU names in wsm doctor'
+  'wl-clipboard: two-way clipboard with macOS (wsm gui / wsm clip)'
+  'hyprland: desktop on its own workspace, shown and hidden by wsm gui'
+  'tigervnc: viewer when QEMU has no GTK UI or for headless sessions'
 )
 install=wsm.install
 backup=('etc/modprobe.d/wsm-kvm.conf')
@@ -56,5 +59,6 @@ package() {
   "$w" completions zsh  > "$pkgdir/usr/share/zsh/site-functions/_wsm"
   "$w" completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/wsm.fish"
   install -Dm644 docs/LINUX.md "$pkgdir/usr/share/doc/wsm/LINUX.md"
+  install -Dm644 docs/HYPRLAND.md "$pkgdir/usr/share/doc/wsm/HYPRLAND.md"
   install -Dm644 README.md     "$pkgdir/usr/share/doc/wsm/README.md"
 }

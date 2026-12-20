@@ -91,6 +91,40 @@ const SYSTEM_OVMF_VARS: &[&str] = &[
 ];
 const SYSTEM_WSM_DATA: &[&str] = &["/usr/share/wsm", "/usr/local/share/wsm"];
 
+/// How a Linux desktop instance shows its screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Display {
+    /// QEMU's own GTK window: redraws at the monitor's refresh rate, frames never leave the process.
+    Gtk,
+    /// Viewer over the VNC socket only: QEMU's VNC server refreshes at a fixed ~33 Hz.
+    Vnc,
+}
+
+/// GTK when this process can reach a desktop session (Wayland or X) and QEMU has the GTK UI
+/// (Arch: `qemu-ui-gtk`, part of `qemu-desktop`/`qemu-full`); else VNC. `WSM_DISPLAY=gtk|vnc` overrides.
+/// Probed once per process: wsmd is long-lived and spawns many VMs.
+pub fn desktop_display(rt: &Runtime) -> Display {
+    static MODE: std::sync::OnceLock<Display> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("WSM_DISPLAY").as_deref() {
+            Ok("vnc") => return Display::Vnc,
+            Ok("gtk") => return Display::Gtk,
+            _ => {}
+        }
+        let session = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+        if !session { return Display::Vnc; }
+        let o = Command::new(rt.qemu()).args(["-display", "help"]).output();
+        if o.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "gtk")) { Display::Gtk } else { Display::Vnc }
+    })
+}
+
+/// `DDDD:BB:DD.F` (lowercase hex), as in /sys/bus/pci/devices.
+pub fn valid_pci_addr(a: &str) -> bool {
+    let b = a.as_bytes();
+    b.len() == 12 && b[4] == b':' && b[7] == b':' && b[10] == b'.'
+        && a.chars().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
 /// The host's hypervisor: WHPX on Windows, KVM on Linux.
 pub fn default_accel() -> &'static str {
     if cfg!(windows) { "whpx,hyperv=off" } else { "kvm" }
@@ -181,7 +215,28 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     p("-device"); p("qemu-xhci,id=xhci,addr=0x5,p2=8,p3=6,conditional-intr-mapping=on");
     p("-device"); p("usb-kbd,id=kbd,bus=xhci.0");
     p("-device"); p("usb-tablet,id=tablet,bus=xhci.0");
-    p("-display"); p("none");
+    // VFIO: one PCIe root port per host slot, the slot's functions kept together (a GPU and its HDMI
+    // audio must stay one multifunction device for the driver to bind).
+    let mut slots: Vec<(&str, Vec<&str>)> = Vec::new();
+    for a in &m.passthrough {
+        let (slot, func) = a.rsplit_once('.').unwrap_or((a, "0"));
+        match slots.iter_mut().find(|(s, _)| *s == slot) { Some((_, f)) => f.push(func), None => slots.push((slot, vec![func])) }
+    }
+    for (i, (slot, funcs)) in slots.iter().enumerate() {
+        p("-device"); p(&format!("pcie-root-port,id=vfio{i},bus=pcie.0,chassis={},slot={}", 10 + i, 10 + i));
+        for f in funcs {
+            let mf = if *f == "0" && funcs.len() > 1 { ",multifunction=on" } else { "" };
+            p("-device"); p(&format!("vfio-pci,host={slot}.{f},bus=vfio{i},addr=00.{f}{mf}"));
+        }
+    }
+    if !cfg!(windows) && !m.gpu && desktop_display(rt) == Display::Gtk {
+        // The desktop window: no menu or tabs, scaled to the window, grabs the keyboard while the
+        // pointer is inside (so Cmd/Super shortcuts reach macOS), and closing it never kills the VM.
+        let gl = if std::env::var("WSM_GTK_GL").as_deref() == Ok("1") { ",gl=on" } else { "" };
+        p("-display"); p(&format!("gtk,show-menubar=off,show-tabs=off,zoom-to-fit=on,window-close=off,grab-on-hover=on{gl}"));
+    } else {
+        p("-display"); p("none");
+    }
     if !cfg!(windows) && !m.gpu {
         // Always-on, viewer-on-demand display (`wsm gui start`): like the hidden GPU window on Windows,
         // the desktop keeps running while no window shows it. A socket file, not a TCP port.
@@ -259,6 +314,13 @@ pub fn spawn(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) -> Re
     std::fs::write(d.pid(), pid.to_string())?;
     if let Some(created) = process_identity(pid) {
         std::fs::write(d.pid().with_extension("identity"), created.to_string())?;
+    }
+    // Linux + Hyprland: park the desktop window on the hidden special workspace before returning, so
+    // `wsm gui start` (which shows it) can't race with this.
+    #[cfg(unix)]
+    if !m.gpu && desktop_display(rt) == Display::Gtk && crate::hypr::available()
+        && let Some(w) = crate::hypr::wait_window(pid, std::time::Duration::from_secs(5)) {
+        crate::hypr::hide(&w);
     }
     if m.gpu && cfg!(windows) {
         std::thread::spawn(move || {
@@ -359,6 +421,17 @@ mod tests {
         assert!(a.iter().any(|x| x.contains("apple-gfx-pci")));
         assert!(a.windows(2).any(|w| w[0] == "-incoming" && w[1] == "unix:C:/w/instances/default/migrate.sock"));
         assert!(a.windows(2).any(|w| w[0] == "-m" && w[1] == "4096M"));
+    }
+
+    #[test]
+    fn passthrough_groups_functions_per_slot() {
+        let (mut m, d, rt) = fixture(false);
+        m.passthrough = vec!["0000:03:00.0".into(), "0000:03:00.1".into(), "0000:07:00.0".into()];
+        let a = build_argv(&m, &d, &rt, false);
+        assert!(a.iter().any(|x| x == "vfio-pci,host=0000:03:00.0,bus=vfio0,addr=00.0,multifunction=on"));
+        assert!(a.iter().any(|x| x == "vfio-pci,host=0000:03:00.1,bus=vfio0,addr=00.1"));
+        assert!(a.iter().any(|x| x == "vfio-pci,host=0000:07:00.0,bus=vfio1,addr=00.0"));
+        assert!(valid_pci_addr("0000:0b:00.0") && !valid_pci_addr("0b:00.0") && !valid_pci_addr("0000:0B:00.0"));
     }
 
     #[test]

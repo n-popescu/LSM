@@ -34,6 +34,10 @@ pub struct Manifest {
     /// `-accel` value. In-kernel irqchip (the default) is the only mode this QEMU boots macOS with;
     /// restore works with it since the round-3 WHPX patches.
     pub accel: String,
+    /// Host PCI functions handed to the guest with VFIO (e.g. a macOS-supported AMD GPU and its
+    /// HDMI audio function): `0000:03:00.0`.
+    #[serde(default)]
+    pub passthrough: Vec<String>,
     pub display: String,
 }
 
@@ -63,6 +67,7 @@ impl Manifest {
             oc_image: String::new(),
             oc_vcpus: 0,
             accel: crate::provider::default_accel().into(),
+            passthrough: Vec::new(),
             display: "1920x1080".into(),
         }
     }
@@ -87,11 +92,17 @@ impl Manifest {
         r
     }
 
+    /// Device state QEMU can't migrate (reims-vgpu, VFIO): `wsm stop` shuts down instead of suspending.
+    pub fn unsuspendable(&self) -> bool { self.gpu || !self.passthrough.is_empty() }
+
     /// The GPU device loses its Vulkan device above this much guest RAM (round 2).
     pub fn validate(&self) -> Result<()> {
         anyhow::ensure!(!(self.gpu && self.ram_mib > 4096), "GPU instances are capped at 4096 MiB RAM");
         anyhow::ensure!(self.ram_mib >= 1024, "RAM below 1024 MiB cannot boot");
         anyhow::ensure!((1..=16).contains(&self.vcpus), "vcpus must be 1..16");
+        for a in &self.passthrough {
+            anyhow::ensure!(crate::provider::valid_pci_addr(a), "passthrough address {a} is not DDDD:BB:DD.F");
+        }
         Ok(())
     }
 }

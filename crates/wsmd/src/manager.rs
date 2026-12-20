@@ -107,6 +107,17 @@ impl Manager {
         if let Some(r) = args["ram"].as_u64() { m.ram_mib = r as u32; }
         if let Some(c) = args["vcpus"].as_u64() { m.vcpus = c as u32; }
         if let Some(r) = args["resolution"].as_str() { m.display = r.to_string(); }
+        // Linux desktop (full base, software-rendered): WindowServer, Finder and apps need more than
+        // the 2 GiB core default. 6 GiB on hosts with 14+ GiB, else 4 GiB.
+        if !cfg!(windows) && !gpu && m.kind != "lite" && args["ram"].is_null() {
+            m.ram_mib = if hostinfo::total_ram_mib().unwrap_or(0) >= 14 * 1024 { 6144 } else { 4096 };
+        }
+        if let Some(list) = args["passthrough"].as_array() {
+            m.passthrough = list.iter().filter_map(|v| v.as_str().map(|s| s.to_lowercase())).collect();
+            for a in &m.passthrough {
+                hostinfo::check_vfio_device(a).map_err(anyhow::Error::msg)?;
+            }
+        }
         m.validate()?;
         if !self.rt.missing().is_empty() {
             bail!("runtime incomplete, missing: {:?}", self.rt.missing());
@@ -369,11 +380,12 @@ impl Manager {
         let (m, d) = self.load(name)?;
         self.pool.invalidate(name);
         let Some(pid) = provider::running_pid(&d) else { bail!("instance is not running") };
-        if m.gpu {
+        if m.unsuspendable() {
             // The apple-gfx device registers a migration blocker and its host-side Vulkan state is not in
             // the VM state stream (P1, logs/r3-p1-*): a GPU instance can only be shut down and cold-booted.
             drop(_g);
-            progress("GPU instances cannot be suspended; shutting down cleanly");
+            progress(if m.gpu { "GPU instances cannot be suspended; shutting down cleanly" }
+                else { "passthrough devices cannot be suspended; shutting down cleanly" });
             let r = self.shutdown(name, progress)?;
             return Ok(json!({"save_s": r["s"], "bytes": 0, "mode": "shutdown"}));
         }
@@ -505,7 +517,7 @@ impl Manager {
     pub fn idle_sweep(&self) {
         for n in self.list() {
             let Ok((m, d)) = self.load(&n) else { continue };
-            if m.idle_minutes == 0 || m.gpu || provider::running_pid(&d).is_none() { continue; }
+            if m.idle_minutes == 0 || m.unsuspendable() || provider::running_pid(&d).is_none() { continue; }
             let idle = {
                 let a = self.activity.lock().unwrap();
                 match a.get(&n) {

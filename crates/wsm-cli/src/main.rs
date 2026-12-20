@@ -1,6 +1,8 @@
 //! `wsm`: macOS subsystem command line (Windows: WHPX; Linux: KVM).
 mod console;
 mod daemon;
+#[cfg(unix)]
+mod desktop;
 mod doctor;
 mod jobs;
 
@@ -73,9 +75,23 @@ enum Cmd {
     Suspend,
     /// Resume a suspended instance (same as start)
     Resume,
-    /// Start or stop the GUI session (GPU instances)
+    /// Show or hide the macOS desktop (Linux: any full-base instance; Windows: GPU instances)
     Gui {
         #[arg(default_value = "start", value_parser = ["start", "stop", "logout", "status", "prewarm"])]
+        action: String,
+        /// Linux/Hyprland: workspace to show the desktop on (default `name:macOS`, or $WSM_WORKSPACE)
+        #[arg(long, short = 'w')]
+        workspace: Option<String>,
+        /// Linux: keep the desktop windowed instead of fullscreen
+        #[arg(long)]
+        windowed: bool,
+        /// Linux: don't start the two-way clipboard bridge
+        #[arg(long)]
+        no_clipboard: bool,
+    },
+    /// Clipboard between the host (Wayland) and macOS: push, pull, or sync (two-way, until the VM stops)
+    Clip {
+        #[arg(value_parser = ["push", "pull", "sync"])]
         action: String,
     },
     Status,
@@ -98,6 +114,13 @@ enum Cmd {
         ram: Option<u32>,
         #[arg(long)]
         vcpus: Option<u32>,
+        /// Guest desktop size, WIDTHxHEIGHT (Linux default: from the focused Hyprland monitor)
+        #[arg(long)]
+        resolution: Option<String>,
+        /// Hand a host PCI function to macOS with VFIO, e.g. a supported AMD GPU: 0000:03:00.0
+        /// (repeat for its audio function). See `wsm doctor` and docs/HYPRLAND.md.
+        #[arg(long)]
+        passthrough: Vec<String>,
     },
     Delete,
     /// Check the host and runtime
@@ -266,7 +289,19 @@ fn run() -> Result<i32> {
             print_suspend(&rpc("suspend", name, json!({}))?);
             Ok(0)
         }
-        Cmd::Gui { action } => {
+        #[cfg(unix)]
+        Cmd::Gui { action, workspace, windowed, no_clipboard } => match action.as_str() {
+            "start" | "prewarm" => desktop::start(name, desktop::Opts { workspace, fullscreen: !windowed, clipboard: !no_clipboard }),
+            "stop" => desktop::stop(name),
+            "status" => desktop::status(name),
+            _ => bail!("`wsm gui {action}` is only for Windows GPU instances"),
+        },
+        #[cfg(unix)]
+        Cmd::Clip { action } => desktop::clip(name, &action),
+        #[cfg(windows)]
+        Cmd::Clip { .. } => bail!("`wsm clip` is Linux-only for now"),
+        #[cfg(windows)]
+        Cmd::Gui { action, .. } => {
             ensure_running(name, true)?;
             let r = rpc("gui", name, json!({"action": action}))?;
             print!("{}", r["out"].as_str().unwrap_or(""));
@@ -294,8 +329,14 @@ fn run() -> Result<i32> {
             for l in &lines[lines.len().saturating_sub(tail)..] { println!("{l}"); }
             Ok(0)
         }
-        Cmd::Create { gpu, base, ram, vcpus } => {
-            let r = rpc("create", name, json!({"gpu": gpu, "base": base.map(|b| b.display().to_string()), "ram": ram, "vcpus": vcpus}))?;
+        Cmd::Create { gpu, base, ram, vcpus, resolution, passthrough } => {
+            // Linux: render the guest at the monitor's size so the window maps 1:1 (or exactly 2:1).
+            let resolution = resolution.or_else(|| {
+                (!cfg!(windows) && !gpu && wsm_core::hypr::available()).then(wsm_core::hypr::focused_monitor).flatten()
+                    .map(|(w, h, _)| { let (w, h) = wsm_core::hypr::guest_resolution(w, h); format!("{w}x{h}") })
+            });
+            let r = rpc("create", name, json!({"gpu": gpu, "base": base.map(|b| b.display().to_string()), "ram": ram, "vcpus": vcpus,
+                "resolution": resolution, "passthrough": passthrough}))?;
             println!("created '{name}' (ssh port {})", r["ssh_port"]);
             Ok(0)
         }

@@ -11,10 +11,12 @@ and SSH plumbing are the same code; only the host layer differs:
 | QMP / serial / migration | Winsock AF_UNIX, ACL owner+SYSTEM | AF_UNIX socket files, mode 0600 in a 0700 dir |
 | runtime home | `%LOCALAPPDATA%\wsm` | `$XDG_DATA_HOME/wsm` (`~/.local/share/wsm`) |
 | `wsm mount` | WebDAV drive letter | `sshfs` into `~/wsm/<instance>` |
-| GPU profile | reims-vgpu on Vulkan | **not available** (needs reims-vgpu's `apple-gfx-pci` device) |
+| desktop | GPU profile window (reims-vgpu, Metal) | QEMU GTK window on a Hyprland workspace, software-rendered; native Metal with a passed-through AMD GPU |
+| clipboard | n/a | two-way text sync (`wsm clip`, started by `wsm gui start`) |
 
 Core (headless) instances, lite and full bases, `exec`, `run --detach`, `cp`, `share`, suspend/resume
-and idle auto-suspend all work.
+and idle auto-suspend all work. **Desktop on Hyprland, performance and GPU passthrough:
+[HYPRLAND.md](HYPRLAND.md).**
 
 ## Install (Arch)
 
