@@ -62,7 +62,7 @@ fn run() -> anyhow::Result<()> {
     let ssh = match (port, user, key) {
         (Some(port), Some(user), Some(key)) => {
             let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-            Some(geom::Ssh { user, port, key, control: dir.join(format!("wsm-coh-{port}")) })
+            Some(geom::Ssh { user, port, key, control: dir.join(format!("wsm-coh-{port}-{}", std::process::id())) })
         }
         _ => None,
     };

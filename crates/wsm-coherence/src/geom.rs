@@ -66,13 +66,32 @@ const GUI_SESSION: &str = "if sudo -n true 2>/dev/null; then exec sudo -n launch
 pub struct Ssh { pub user: String, pub port: u16, pub key: PathBuf, pub control: PathBuf }
 
 impl Ssh {
+    /// Short commands share one connection (`control`, this process's own: a master left by an
+    /// earlier, killed coherence is never reused).
     pub fn command(&self, remote: &str) -> Command {
+        self.build(remote, &["-o", "ControlMaster=auto", "-o", &format!("ControlPath={}", self.control.display()), "-o", "ControlPersist=120"])
+    }
+
+    /// The long-lived window stream gets a connection of its own: through a shared master it once
+    /// stalled after the first update and coherence showed no macOS windows.
+    fn stream(&self, remote: &str) -> Command {
+        self.build(remote, &["-o", "ControlPath=none"])
+    }
+
+    fn build(&self, remote: &str, mux: &[&str]) -> Command {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new("ssh");
         c.args(["-i", &self.key.display().to_string(), "-p", &self.port.to_string(),
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
-            "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-            "-o", "ControlMaster=auto", "-o", &format!("ControlPath={}", self.control.display()), "-o", "ControlPersist=120"])
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+            .args(mux)
             .arg(format!("{}@127.0.0.1", self.user)).arg(remote);
+        // ssh ends with coherence, even when the agent kills it: otherwise each restart left its
+        // window stream running in macOS and a stale connection behind.
+        // SAFETY: only an async-signal-safe prctl between fork and exec.
+        unsafe {
+            c.pre_exec(|| rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::TERM)).map_err(Into::into));
+        }
         c
     }
 
@@ -105,7 +124,7 @@ pub fn watch(ssh: Ssh, out: Arc<Mutex<Option<Vec<GWin>>>>, wake: impl Fn() + Sen
         loop {
             attempt += 1;
             let t = std::time::Instant::now();
-            match ssh.command(WATCH_COMMAND).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            match ssh.stream(WATCH_COMMAND).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
                 Ok(mut ch) => {
                     // The bridge ignores stdin; the JXA fallback reads its script from it.
                     if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(GUEST_SCRIPT.as_bytes()); }
@@ -164,11 +183,12 @@ pub const MENUBAR_KEY: u64 = 0;
 /// itself is already there).
 const SYSTEM: [&str; 3] = ["Window Server", "Dock", "WSM Bridge"];
 /// Notification banners: their own host window each (placed top right by the session agent), not
-/// part of the menu bar, which would otherwise stretch down to them.
+/// part of the menu bar, which would otherwise stretch down to them. Only above the desktop: the
+/// same owner's desktop widgets sit at the desktop level (a large negative layer) and are not apps.
 const NOTIFY: [&str; 2] = ["NotificationCenter", "Notification Center"];
 
 pub fn layout(wins: &[GWin], screen: Rect) -> Vec<HostWin> {
-    let normal = |w: &GWin| (w.layer == 0 || NOTIFY.contains(&w.owner.as_str())) && w.w >= 50 && w.h >= 30 && !SYSTEM.contains(&w.owner.as_str());
+    let normal = |w: &GWin| (w.layer == 0 || (w.layer > 0 && NOTIFY.contains(&w.owner.as_str()))) && w.w >= 50 && w.h >= 30 && !SYSTEM.contains(&w.owner.as_str());
     let mut host: Vec<(HostWin, Vec<usize>)> = Vec::new(); // (window, indices of its guest parts)
     let mut bar = HostWin { key: MENUBAR_KEY, pid: 0, app: "macOS".into(), title: "macOS menu bar".into(), rect: Rect::default(), occluders: vec![] };
     let mut bar_parts = Vec::new();
@@ -200,10 +220,17 @@ pub fn layout(wins: &[GWin], screen: Rect) -> Vec<HostWin> {
         let front = *parts.iter().min().unwrap_or(&0);
         h.rect = h.rect.intersect(&screen);
         h.occluders = wins.iter().enumerate()
-            .filter(|(j, o)| *j < front && !parts.contains(j) && o.w > 0 && o.h > 0)
+            .filter(|(j, o)| *j < front && !parts.contains(j) && o.w > 0 && o.h > 0 && covers(o))
             .map(|(_, o)| o.rect().intersect(&h.rect)).filter(|r| !r.is_empty()).collect();
         h
     }).filter(|h| !h.rect.is_empty()).collect()
+}
+
+/// Whether a window in front hides what is behind it. Not the Dock: on Tahoe it owns a transparent
+/// full-screen window in front of every app, which blacked out whole app windows. Not desktop-level
+/// windows (widgets) either.
+fn covers(w: &GWin) -> bool {
+    w.owner != "Dock" && w.layer >= 0
 }
 
 /// Spans of row `y` in `[x0, x1)` not covered by any occluder.
@@ -265,6 +292,11 @@ mod tests {
         let l = layout(&wins, screen);
         assert_eq!(l[0].rect, Rect::new(0, 0, 1920, 24), "the banner does not stretch the menu bar");
         assert!(l.iter().any(|h| h.key == 7 && h.app == "NotificationCenter"));
+        let dock = w(5, 4, "Dock", 20, 0, 0, 1920, 1080);
+        let l = layout(&[dock, w(6, 7, "Safari", 0, 276, 32, 1324, 940)], screen);
+        assert!(l.iter().any(|h| h.app == "Safari" && h.occluders.is_empty()), "the Dock's full-screen window hides nothing");
+        let widget = w(8, 6, "Notification Center", -2147483601, 8, 38, 180, 180);
+        assert!(layout(&[widget], screen).is_empty(), "desktop widgets are not windows");
         let l = layout(&[w(3, 2, "WSM Bridge", 0, 100, 100, 640, 480), w(4, 3, "Notes", 0, 0, 30, 400, 300)], screen);
         assert!(l.iter().all(|h| h.app != "WSM Bridge"), "a Linux window's macOS view is not mirrored back");
         let f = fake("1:0,0,100,80;2:50,50,200,100:Notes");
