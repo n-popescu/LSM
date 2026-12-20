@@ -165,6 +165,14 @@ Later the same day, after the owner ran the root steps (`ignore_msrs`, packages,
     serial was `C02` + random hex. `wsm_core::smbios` ports macserial's iMac20,1 serial/MLB rules;
     new instances get one, `wsm identity --new` replaces a stopped instance's. The owner checks the
     serial at checkcoverage.apple.com (CAPTCHA: theirs to do).
+    The serial alone was not enough: with `kern.hv_vmm_present` = 1, Anisette provisioning fails
+    (`-8008`). Hiding the CPU's hypervisor bit (`-hypervisor`) fixed provisioning but panicked XNU
+    in XCPM a minute later, and the restart found OpenCore's writable volume emptied ("no bootable
+    device"; OpenCore is now read-only virtio at runtime too). Provisioning done in that boot
+    persisted, and sign-in then worked with the bit back. For later re-provisioning, OpenCore now
+    swaps the kernel's `hv_vmm_present`/`hibernatecount` sysctl names (reims-vgpu's method,
+    Darwin 25 only); first cold boot with it not yet verified. `DeviceIdentity`/BAA `-10000` lines
+    show even when sign-in succeeds: look for `ADIProvisioningEnd succeeded` or `-8008`.
   - Two monitors: macOS mode moves the windows on the guest monitor's workspace to the other
     monitor and gives them back in Linux mode.
 
