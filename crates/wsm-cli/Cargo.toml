@@ -17,3 +17,6 @@ wsm-core.workspace = true
 wsm-builder = { path = "../wsm-builder" }
 clap.workspace = true
 clap_complete = "4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["process"] }

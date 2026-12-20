@@ -97,6 +97,8 @@ pub struct State {
     outputs: Vec<(wl_output::WlOutput, String)>,
     /// The monitor the guest desktop is sized for (`monitor` in config.toml, else the focused one).
     desktop_output: Option<String>,
+    /// Running under Hyprland (not `--fake`): windows are placed with hyprctl.
+    in_hypr: bool,
     mode: Mode,
     as_window: bool,
     /// Apps mode: Ctrl acts as Command (Ctrl+C copies in macOS apps, as in Linux ones).
@@ -124,6 +126,23 @@ pub struct State {
 }
 
 /// Guest pixels per surface unit for a window shown at `size`.
+/// Hyprland re-centres a floating window whose size changes; macOS keeps the edges the person did
+/// not drag (a window that grows grows down and right, under a still pointer). So once the new size
+/// is applied, our window (found by pid, title and its old size) moves to where its old top-left
+/// was, shifted as the guest window's own top-left moved (`moved`).
+fn anchor_resize(title: String, old_size: (i32, i32), moved: (i32, i32)) {
+    let pid = i64::from(std::process::id());
+    let ours = |c: &&wsm_core::hypr::Client| c.pid == pid && c.title == title;
+    let clients = wsm_core::hypr::clients();
+    let Some(c) = clients.iter().filter(ours).find(|c| c.size == old_size).or_else(|| clients.iter().find(ours)) else { return };
+    let (addr, x, y) = (c.address.clone(), c.at.0 + moved.0, c.at.1 + moved.1);
+    std::thread::spawn(move || {
+        // After the commit with the new size, which is when Hyprland re-centres.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        wsm_core::hypr::batch_quiet(&[format!("movewindowpixel exact {x} {y},address:{addr}")]);
+    });
+}
+
 fn scale(rect: Rect, size: (i32, i32)) -> (f64, f64) {
     if size.0 <= 0 || size.1 <= 0 { return (1.0, 1.0); }
     (rect.w as f64 / size.0 as f64, rect.h as f64 / size.1 as f64)
@@ -173,6 +192,10 @@ impl State {
                     let resized = win.host.rect.w != w || win.host.rect.h != hh;
                     if resized {
                         log::debug!("window resized: {} -> {w}x{hh}", h.title);
+                        if self.in_hypr && h.key != DESKTOP_KEY && matches!(win.role, Role::Top { .. }) {
+                            let old = &win.host;
+                            anchor_resize(old.title.clone(), (old.rect.w, old.rect.h), (h.rect.x - old.rect.x, h.rect.y - old.rect.y));
+                        }
                         match &win.role {
                             Role::Top { top, .. } if h.key != DESKTOP_KEY => { top.set_min_size(w, hh); top.set_max_size(w, hh); win.size = (w, hh); }
                             _ => {}
@@ -575,6 +598,7 @@ pub fn run(o: Opts) -> Result<()> {
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
         outputs: Vec::new(),
         desktop_output: if o.fake.is_some() { None } else { wsm_core::hypr::guest_monitor_name() },
+        in_hypr: o.fake.is_none() && wsm_core::hypr::available(),
         mode: o.mode, as_window: o.window, swap_ctrl_cmd: o.swap_ctrl_cmd, host_cursor: o.host_cursor, exclusive: false,
         pointer: None, keyboard: None,
         wins: HashMap::new(), by_surface: HashMap::new(),

@@ -59,6 +59,19 @@ pub fn command(t: &Target, control: Option<&Path>) -> Command {
     c
 }
 
+/// `ssh -N` that makes the guest's `127.0.0.1:<port>` reach the host's `127.0.0.1:<port>`. GUI
+/// apps in macOS may not reach the host's private address (10.0.2.2) without a Local Network
+/// permission; loopback needs none. Exits when the forward cannot be set up.
+pub fn reverse_tunnel(t: &Target, port: u16) -> Command {
+    let mut c = Command::new(ssh_exe("ssh"));
+    c.args(common(t, "-p"));
+    c.args(["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ControlPath=none", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]);
+    c.arg("-R").arg(format!("127.0.0.1:{port}:127.0.0.1:{port}"));
+    c.arg(format!("{}@127.0.0.1", t.user));
+    hidden(&mut c);
+    c
+}
+
 pub fn exec(t: &Target, argv: &[String]) -> Result<Output> {
     let mut c = Command::new(ssh_exe("ssh"));
     c.args(common(t, "-p")).arg(format!("{}@127.0.0.1", t.user)).arg(shell_join(argv)).stdin(Stdio::null());

@@ -172,6 +172,7 @@ pub fn lua_dispatch(cmd: &str) -> Option<String> {
         }
         "focuswindow" => format!("hl.dsp.focus({{window={}}})", lua_str(args)),
         "focuscurrentorlast" => "hl.dsp.focus({last=true})".into(),
+        "focusmonitor" => format!("hl.dsp.focus({{monitor={}}})", lua_str(args)),
         "fullscreen" => {
             let mode = if rest.trim() == "1" { "maximized" } else { "fullscreen" };
             format!("hl.dsp.window.fullscreen({{mode=\"{mode}\", action=\"toggle\"{w}}})")
@@ -349,6 +350,8 @@ pub struct Client {
     pub pid: i64,
     /// Logical size.
     pub size: (i32, i32),
+    /// Top-left corner, in the layout's logical pixels.
+    pub at: (i32, i32),
 }
 
 pub fn clients() -> Vec<Client> {
@@ -361,7 +364,15 @@ pub fn clients() -> Vec<Client> {
         floating: c["floating"].as_bool().unwrap_or(false),
         pid: c["pid"].as_i64().unwrap_or(0),
         size: (c["size"][0].as_i64().unwrap_or(0) as i32, c["size"][1].as_i64().unwrap_or(0) as i32),
+        at: (c["at"][0].as_i64().unwrap_or(0) as i32, c["at"][1].as_i64().unwrap_or(0) as i32),
     }).collect()).unwrap_or_default()
+}
+
+/// Every monitor: (name, its active workspace's name).
+pub fn monitors() -> Vec<(String, String)> {
+    json(&["monitors", "-j"]).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
+        .filter_map(|m| Some((m["name"].as_str()?.to_string(), m["activeWorkspace"]["name"].as_str()?.to_string())))
+        .collect()
 }
 
 /// Name of the focused workspace (`name:` prefix not included, as Hyprland reports it).
@@ -469,6 +480,7 @@ mod tests {
         assert_eq!(t("movetoworkspacesilent name:macOS,address:0x1"), r#"hl.dsp.window.move({workspace="name:macOS", follow=false, window="address:0x1"})"#);
         assert_eq!(t("focuswindow address:0x1"), r#"hl.dsp.focus({window="address:0x1"})"#);
         assert_eq!(t("workspace name:macOS"), r#"hl.dsp.focus({workspace="name:macOS"})"#);
+        assert_eq!(t("focusmonitor DP-1"), r#"hl.dsp.focus({monitor="DP-1"})"#);
         assert_eq!(t("fullscreen 0"), r#"hl.dsp.window.fullscreen({mode="fullscreen", action="toggle"})"#);
         assert_eq!(t("submap wsm-macos"), r#"hl.dsp.submap("wsm-macos")"#);
         assert_eq!(t("submap reset"), r#"hl.dsp.submap("reset")"#);

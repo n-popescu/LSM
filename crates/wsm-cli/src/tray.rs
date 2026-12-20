@@ -258,7 +258,7 @@ pub const APPLET: &str = r#"ObjC.import('Cocoa');
 var app = Application.currentApplication(); app.includeStandardAdditions = true;
 var item = null, last = '', target = null;
 function call(path) {
-  try { return app.doShellScript('c=$(cat "$HOME/.wsm/bridge") && /usr/bin/curl -fsS -m 3 "http://10.0.2.2:${c%% *}/${c#* }/' + path + '"'); } catch (e) { return null; }
+  try { return app.doShellScript('c=$(cat "$HOME/.wsm/bridge") && u="${c%% *}/${c#* }/' + path + '" && { /usr/bin/curl -fsS -m 3 "http://127.0.0.1:$u" || /usr/bin/curl -fsS -m 3 "http://10.0.2.2:$u"; }'); } catch (e) { return null; }
 }
 if (!$.WSMTrayTarget) {
   ObjC.registerSubclass({ name: 'WSMTrayTarget', methods: { 'click:': { types: ['void', ['id']], implementation: function (s) {

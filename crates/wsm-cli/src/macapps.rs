@@ -24,7 +24,8 @@ pub struct MacApp {
 /// The guest script: list apps (skipping agents, background-only apps and our Linux stand-ins)
 /// and make a 256 px PNG of each one's icon in `~/.wsm/macicons/<id>.png` when missing or older
 /// than the app: from its `.icns` with sips, else QuickLook (apps with only an asset catalog).
-pub const SCAN: &str = r#"mkdir -p ~/.wsm/macicons && cd ~/.wsm/macicons || exit 1
+pub const SCAN: &str = r#"[ -n "$ZSH_VERSION" ] && setopt null_glob  # zsh (the login shell) fails a glob that matches nothing
+mkdir -p ~/.wsm/macicons && cd ~/.wsm/macicons || exit 1
 T=$(mktemp -d)
 PB=/usr/libexec/PlistBuddy
 for A in /Applications/*.app /Applications/Utilities/*.app /System/Applications/*.app /System/Applications/Utilities/*.app "$HOME"/Applications/*.app; do

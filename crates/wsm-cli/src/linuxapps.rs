@@ -9,7 +9,9 @@
 //! stand-in runs, so the Dock shows it as running, like any Mac app.
 //!
 //! The bridge listens on 127.0.0.1, which the guest reaches as 10.0.2.2 (QEMU user networking), and
-//! takes `GET /<token>/<action>/<app id>`. The guest learns port and token from `~/.wsm/bridge`.
+//! takes `GET /<token>/<action>/<app id>`. The guest learns port and token from `~/.wsm/bridge`,
+//! and reaches it on its own 127.0.0.1 through the agent's reverse SSH tunnel (macOS's Local
+//! Network privacy silently blocks GUI apps from the host's 10.0.2.2), else on 10.0.2.2.
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -244,7 +246,7 @@ property misses : 0
 
 on call(action)
 	try
-		return do shell script "c=$(cat \"$HOME/.wsm/bridge\") && /usr/bin/curl -fsS -m 2 \"http://10.0.2.2:${{c%% *}}/${{c#* }}/" & action & "/" & appId & "\""
+		return do shell script "c=$(cat \"$HOME/.wsm/bridge\") && u=\"${{c%% *}}/${{c#* }}/" & action & "/" & appId & "\" && {{ /usr/bin/curl -fsS -m 2 \"http://127.0.0.1:$u\" || /usr/bin/curl -fsS -m 2 \"http://10.0.2.2:$u\"; }}"
 	on error
 		return "error"
 	end try
@@ -253,7 +255,7 @@ end call
 on openWith(args)
 	-- Files (as POSIX paths) or URLs, opened on Linux; the host maps shared paths or copies the file.
 	try
-		do shell script "c=$(cat \"$HOME/.wsm/bridge\") && /usr/bin/curl -fsS -m 60 -G" & args & " \"http://10.0.2.2:${{c%% *}}/${{c#* }}/open/" & appId & "\""
+		do shell script "c=$(cat \"$HOME/.wsm/bridge\") && u=\"${{c%% *}}/${{c#* }}/open/" & appId & "\" && {{ /usr/bin/curl -fsS -m 60 -G" & args & " \"http://127.0.0.1:$u\" || /usr/bin/curl -fsS -m 60 -G" & args & " \"http://10.0.2.2:$u\"; }}"
 	end try
 end openWith
 
@@ -306,7 +308,7 @@ end quit
 fn fingerprint(a: &App, icon: Option<&Path>) -> String {
     let icon_t = icon.and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-    format!("v2|{}|{}|{icon_t}|{}", a.id, a.name, a.mimes.join(","))
+    format!("v3|{}|{}|{icon_t}|{}", a.id, a.name, a.mimes.join(","))
 }
 
 /// Guest shell script that builds (or rebuilds) one stand-in from `~/.wsm/icons/<id>.png`.
@@ -323,7 +325,13 @@ if osacompile -s -o "$A" "$T/s.applescript"; then
   for k in CFBundleName CFBundleDisplayName CFBundleIdentifier; do /usr/libexec/PlistBuddy -c "Delete :$k" "$P" >/dev/null 2>&1; done
   /usr/libexec/PlistBuddy -c "Add :CFBundleName string "{name} -c "Add :CFBundleDisplayName string "{name} -c "Add :CFBundleIdentifier string org.wsm.linux."{id} "$P"
   I="$HOME/.wsm/icons/"{id}".png"
-  if [ -f "$I" ]; then sips -s format icns "$I" --out "$A/Contents/Resources/applet.icns" >/dev/null 2>&1 || true; fi
+  # The icon: osacompile names droplet.icns (the applet opens files) and adds an Assets.car whose
+  # CFBundleIconName icon macOS prefers, so both go and both .icns get the app's.
+  R="$A/Contents/Resources"
+  if [ -f "$I" ] && sips -s format icns "$I" --out "$R/applet.icns" >/dev/null 2>&1; then
+    cp "$R/applet.icns" "$R/droplet.icns"; rm -f "$R/Assets.car"
+    /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$P" >/dev/null 2>&1
+  fi
 {doc}  codesign -f -s - "$A" >/dev/null 2>&1 || true
   touch "$A"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$A" >/dev/null 2>&1 || true
@@ -398,7 +406,10 @@ pub fn sync(target: &wsm_core::ssh::Target, apps: &[App]) -> Result<()> {
     }
     if std::fs::read_dir(&tmp)?.next().is_some() {
         let src = format!("{}/.", tmp.display());
-        if wsm_core::ssh::copy(target, &src, ":.wsm/icons/", true).unwrap_or(1) != 0 { log::warn!("linux apps: copying icons failed; stand-ins get the generic icon"); }
+        let copied = wsm_core::ssh::copy(target, &src, ":.wsm/icons/", true).unwrap_or(1) == 0;
+        let _ = std::fs::remove_dir_all(&tmp);
+        // Not built with the generic icon and recorded as done: the next session tries again.
+        anyhow::ensure!(copied, "copying the stand-ins' icons failed");
     }
     let _ = std::fs::remove_dir_all(&tmp);
     let mut built = 0;

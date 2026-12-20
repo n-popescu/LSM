@@ -163,6 +163,11 @@ pub fn exit(name: &str, force: bool) -> Result<i32> {
 
 // ------------------------------------------------------------------------------------------ agent
 
+/// A workspace as a dispatcher argument: numbered ones by number, the rest by name.
+fn ws_arg(ws: &str) -> String {
+    if ws.parse::<i64>().is_ok() { ws.to_string() } else { format!("name:{ws}") }
+}
+
 struct WinInfo {
     app: String,
     workspace: String,
@@ -190,6 +195,9 @@ struct Agent {
     gpu: bool,
     mode: Mutex<Mode>,
     prev_ws: Mutex<Option<String>>,
+    /// Windows macOS mode moved off the guest's monitor onto another one: (address, workspace
+    /// they were on), given back in Linux mode.
+    parked: Mutex<Vec<(String, String)>>,
     coherence: Mutex<Option<(Child, ChildStdin)>>,
     quitting: Mutex<bool>,
     catalog: Mutex<Vec<App>>,
@@ -210,6 +218,29 @@ fn sh(cmd: &str) {
 }
 
 impl Agent {
+    /// Keeps the reverse tunnel that puts the bridge on the guest's loopback up, for the agent's
+    /// life: the ssh dies with the agent, and is started again when it exits (the VM restarted,
+    /// or an old tunnel still holds the guest's port for a moment).
+    fn keep_tunnel(&self, port: u16) {
+        loop {
+            if *self.quitting.lock().unwrap() { return; }
+            let mut cmd = wsm_core::ssh::reverse_tunnel(&self.t(), port);
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt;
+                // SAFETY: only an async-signal-safe prctl between fork and exec.
+                unsafe { cmd.pre_exec(|| rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::TERM)).map_err(Into::into)); }
+            }
+            let t = Instant::now();
+            match cmd.status() {
+                Ok(s) => log::debug!("session: bridge tunnel ended ({s}) after {} s", t.elapsed().as_secs()),
+                Err(e) => log::warn!("session: bridge tunnel: {e}"),
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+
     fn t(&self) -> Target<'_> { Target { user: &self.target.0, port: self.target.1, key: &self.target.2 } }
 
     fn job(&self, j: Job) {
@@ -307,11 +338,27 @@ impl Agent {
         let t = Instant::now();
         match want {
             Mode::MacOs => {
-                if let Some(ws) = hypr::active_workspace().filter(|w| w != MAC_WS) { *self.prev_ws.lock().unwrap() = Some(ws); }
+                // macOS takes the guest's monitor; with a second one, the windows on the guest
+                // monitor's workspace move there and stay usable.
+                let monitors = hypr::monitors();
+                let guest = hypr::guest_monitor_name();
+                let guest_ws = guest.as_ref().and_then(|g| monitors.iter().find(|(n, _)| n == g)).map(|(_, ws)| ws.clone());
+                let other_ws = monitors.iter().find(|(n, _)| Some(n) != guest.as_ref()).map(|(_, ws)| ws.clone());
+                if let Some(ws) = guest_ws.clone().or_else(hypr::active_workspace).filter(|w| w != MAC_WS) { *self.prev_ws.lock().unwrap() = Some(ws); }
                 self.coherence_cmd("desktop");
                 sh(&self.cfg.hide_bar);
                 self.apply_binds(Mode::MacOs, false);
-                let mut cmds = vec![format!("workspace name:{MAC_WS}"), format!("submap {SUBMAP}")];
+                let mut cmds = Vec::new();
+                if let (Some(from), Some(to)) = (guest_ws.filter(|w| w != MAC_WS), other_ws.filter(|w| w != MAC_WS)) {
+                    let mut parked = self.parked.lock().unwrap();
+                    for c in hypr::clients().iter().filter(|c| c.workspace == from && !is_ours(&c.class)) {
+                        cmds.push(format!("movetoworkspacesilent {},address:{}", ws_arg(&to), c.address));
+                        parked.push((c.address.clone(), from.clone()));
+                    }
+                }
+                if let Some(g) = &guest { cmds.push(format!("focusmonitor {g}")); }
+                cmds.push(format!("workspace name:{MAC_WS}"));
+                cmds.push(format!("submap {SUBMAP}"));
                 // Windows already there float, so the desktop is not covered.
                 for c in hypr::clients().iter().filter(|c| c.workspace == MAC_WS && !c.floating && !is_ours(&c.class)) {
                     cmds.push(format!("setfloating address:{}", c.address));
@@ -340,6 +387,13 @@ impl Agent {
                     cmds.push(format!("movetoworkspacesilent {ws},address:{addr}"));
                     if !floating && c.floating { cmds.push(format!("settiled address:{addr}")); }
                 }
+                // And the windows parked on the other monitor go back to the guest's.
+                for (addr, ws) in self.parked.lock().unwrap().drain(..) {
+                    if clients.get(&addr).is_some_and(|c| c.workspace != MAC_WS && c.workspace != ws) {
+                        cmds.push(format!("movetoworkspacesilent {},address:{addr}", ws_arg(&ws)));
+                    }
+                }
+                if let Some(g) = hypr::guest_monitor_name() { cmds.push(format!("focusmonitor {g}")); }
                 cmds.push(format!("workspace {back_ws}"));
                 hypr::batch(&cmds);
             }
@@ -613,7 +667,7 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     let agent = Arc::new(Agent {
         name: name.to_string(), cfg: cfg.clone(), exe: std::env::current_exe()?,
         target: (m.user.clone(), m.ssh_port, key), gpu: m.gpu,
-        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), coherence: Mutex::new(None), quitting: Mutex::new(false),
+        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), parked: Mutex::new(Vec::new()), coherence: Mutex::new(None), quitting: Mutex::new(false),
         catalog: Mutex::new(if cfg.dock_apps { linuxapps::catalog() } else { Vec::new() }),
         adhoc: Mutex::default(), windows: Mutex::default(), launched: Mutex::default(), host_opened: Mutex::default(), jobs: Mutex::new(None),
     });
@@ -635,7 +689,8 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     let port = linuxapps::serve(port0, token.clone(), agent.clone() as Arc<dyn linuxapps::Host>)?;
     std::fs::write(d.root.join("bridge.json"), json!({"port": port, "token": token}).to_string())?;
     wsm_core::ssh::restrict_to_owner(&d.root.join("bridge.json"));
-    log::info!("session: app bridge on 127.0.0.1:{port} (guest: 10.0.2.2:{port})");
+    log::info!("session: app bridge on 127.0.0.1:{port} (guest: 127.0.0.1:{port} through SSH, else 10.0.2.2:{port})");
+    { let a = agent.clone(); std::thread::Builder::new().name("bridge-tunnel".into()).spawn(move || a.keep_tunnel(port))?; }
     let (tx, rx) = mpsc::channel();
     *agent.jobs.lock().unwrap() = Some(tx);
     { let a = agent.clone(); let tok = token.clone(); std::thread::Builder::new().name("guest-jobs".into()).spawn(move || a.worker(rx, port, tok))?; }
