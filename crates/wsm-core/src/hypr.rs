@@ -169,6 +169,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "linux")] // liveness is checked through /proc
     fn finds_live_instance_on_disk() {
         let dir = std::env::temp_dir().join(format!("wsm-hypr-test-{}", std::process::id()));
         let live = dir.join("hypr").join("live_sig");

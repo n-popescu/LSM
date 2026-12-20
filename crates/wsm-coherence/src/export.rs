@@ -46,7 +46,7 @@ pub fn encode(px: &[u8], w: u32, h: u32, stride: u32, bgr_order: bool, quality: 
     let mut rgb = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h as usize {
         let row = &px[y * stride as usize..][..w as usize * 4];
-        for p in row.chunks_exact(4) {
+        for p in row.as_chunks::<4>().0 {
             if bgr_order { rgb.extend([p[2], p[1], p[0]]); } else { rgb.extend([p[0], p[1], p[2]]); }
         }
     }

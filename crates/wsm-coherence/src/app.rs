@@ -425,7 +425,7 @@ pub fn run(o: Opts) -> Result<()> {
         if let Some(path) = &o.dump && !dumped && fb.lock().unwrap().updates >= 1 && t0.elapsed() >= Duration::from_secs(2) {
             let f = fb.lock().unwrap();
             let mut ppm = format!("P6\n{} {}\n255\n", f.w, f.h).into_bytes();
-            for p in f.px.chunks_exact(4) { ppm.extend([p[2], p[1], p[0]]); }
+            for p in f.px.as_chunks::<4>().0 { ppm.extend([p[2], p[1], p[0]]); }
             std::fs::write(path, ppm)?;
             dumped = true;
         }
