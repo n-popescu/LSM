@@ -1,0 +1,443 @@
+--- a/crates/reims-vgpu/Cargo.toml
++++ b/crates/reims-vgpu/Cargo.toml
+@@ -44,6 +44,10 @@
+ # The platform's runtime, metal2vulkan-runtime: the pool's block source over it (`pool::rt_blocks`).
+ metal2vulkan-runtime.workspace = true
+ 
++# wsm: the display's dma-buf export (`graphics::export`): sockets and SCM_RIGHTS.
++[target.'cfg(target_os = "linux")'.dependencies]
++libc.workspace = true
++
+ # On Windows, a file's ID and times, which name the library's build (`graphics/answers/windows.rs`),
+ # and the lines a fault writes (`faults.rs`): its exception handler, the loader's and the unwind's
+ # queries, the thread's name and stderr.
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -49,7 +49,7 @@
+ use std::borrow::Cow;
+ use std::collections::HashMap;
+ use std::marker::PhantomData;
+-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, OnceLock, Weak};
+ 
+ use metal2vulkan_runtime::host_time;
+@@ -188,6 +188,9 @@
+ mod nvidia;
+ mod present;
+ mod read;
++/// wsm: display 0's frames as dma-bufs for one client (`REIMS_VGPU_EXPORT_SOCKET`).
++#[cfg(target_os = "linux")]
++mod export;
+ mod rt_window;
+ mod sink;
+ mod slow_answers;
+@@ -1139,6 +1142,17 @@
+                     Arc::clone(&screen),
+                     displays,
+                 ));
++                #[cfg(target_os = "linux")]
++                if display == 0 && windows.is_empty() {
++                    export::serve(
++                        &platform,
++                        &region,
++                        &shown,
++                        &control.presented[display],
++                        Arc::clone(&screen),
++                        displays,
++                    );
++                }
+                 first_shown.get_or_insert(shown);
+                 screens.push(Box::new(SharedScreen {
+                     screen,
+@@ -1797,6 +1811,8 @@
+     holds: Mutex<Vec<Weak<DisplayHold>>>,
+     /// The surface's IOSurface ID, 0 for none.
+     surface_id: AtomicU32,
++    /// wsm: how many presents the display took, which the exporter (`export`) watches.
++    pub(crate) shows: AtomicU64,
+     /// The window, once it has opened.
+     window: OnceLock<Arc<Window>>,
+     /// A surface of a format the sink cannot draw was logged.
+@@ -1829,6 +1845,7 @@
+             retired: Mutex::default(),
+             holds: Mutex::default(),
+             surface_id: AtomicU32::new(0),
++            shows: AtomicU64::new(0),
+             window: OnceLock::new(),
+             refused: AtomicBool::new(false),
+             formats: Mutex::new(None),
+@@ -1938,6 +1955,7 @@
+             }
+             *shown = (shown.0.wrapping_add(1), Arc::new(next));
+         }
++        self.shows.fetch_add(1, Ordering::AcqRel);
+         if let Shows::Surface(_, Some(shown)) = &shows {
+             reims_vgpu_vulkan::recorder::present(&shown.texture);
+         }
+--- a/crates/reims-vgpu/src/graphics/export.rs
++++ b/crates/reims-vgpu/src/graphics/export.rs
+@@ -0,0 +1,363 @@
++//! wsm: display 0's frames handed to one Wayland client as dma-bufs, with no read-back.
++//!
++//! **Why.** A read ([`super::read`]) draws the display into a texture, copies it to a staging
++//! buffer, waits twice, and copies it into QEMU's console, which VNC compares, encodes and sends
++//! again: at 2560 × 1440 that is ~15 MB a frame through several CPU copies and a socket, which no
++//! monitor rate past ~60 Hz survives. Here the same draw goes into a few exported surfaces
++//! (linear BGRA8 dma-bufs), which the client (wsm-coherence) attaches to its Wayland surface as
++//! they are: the frame never leaves the GPU.
++//!
++//! **When.** Where `REIMS_VGPU_EXPORT_SOCKET` names a path: a thread listens there (a
++//! `SOCK_SEQPACKET` socket, one client at a time) for display 0 of a device of no window.
++//!
++//! **Wire.** Little-endian, one message a packet.
++//! - Server, at the connection and at each change of the mode: `BUFS` (`u32` magic `0x52564742`,
++//!   width, height, DRM fourcc, `u64` modifier, then stride, offset and count, `u32` each) with
++//!   `count` dma-buf fds (`SCM_RIGHTS`), buffer `i` the `i`th fd.
++//! - Client: `u32` index, the buffer it has free for the next frame; one ask at a time.
++//! - Server, once the display shows something the client has not been sent (a present, the
++//!   scanout's refresh, or 250 ms gone by) and the draw into that buffer has finished on the GPU:
++//!   `u32` magic `0x52564746`, the index, the device's present count (`u64`), and the draw's time
++//!   in microseconds (`u32`). A new `BUFS` may come instead, after which the ask is void.
++//!
++//! **Order.** The draw is waited for before the answer, so the client's compositor reads a
++//! finished frame. Each surface's acquire is recorded before each draw into it, since the
++//! compositor read it since (`SurfaceMemory::external_writes_done`).
++
++use std::io::{Error as IoError, ErrorKind};
++use std::os::fd::{AsRawFd, OwnedFd};
++use std::sync::Arc;
++use std::sync::atomic::Ordering;
++use std::time::{Duration, Instant};
++
++use reims_vgpu_graphics::Screen;
++use reims_vgpu_graphics::display::offered_in_room;
++use reims_vgpu_graphics::region::Region;
++use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
++use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
++use reims_vgpu_vulkan::core::platform::resource::{
++    ExportedSurface, SurfaceDesc, SurfaceHandle, SurfacePlaneDesc,
++};
++use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
++use reims_vgpu_vulkan::core::raise::OnFault;
++use reims_vgpu_window::PixelRect;
++
++use super::sink::ScanoutDraw;
++use super::{Presented, Shown};
++use crate::entry::no_catch;
++use crate::platform::ApiPlatform;
++
++/// The surfaces a client cycles through: one shown, one queued, one drawn into.
++const BUFFERS: usize = 3;
++/// `MTLPixelFormatBGRA8Unorm`.
++const BGRA8_UNORM: u64 = 80;
++/// `MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget`.
++const USAGE: u64 = 0x1 | 0x4;
++/// `DRM_FORMAT_XRGB8888`: BGRA8 in memory, alpha ignored.
++const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
++/// `DRM_FORMAT_MOD_LINEAR`, the exported surfaces' layout.
++const MOD_LINEAR: u64 = 0;
++const MAGIC_BUFS: u32 = 0x5256_4742;
++const MAGIC_FRAME: u32 = 0x5256_4746;
++/// A frame goes out at least this often, whatever changed (a power change, a colour change).
++const AT_LEAST: Duration = Duration::from_millis(250);
++
++/// What the exporter shares with the device.
++struct Shared<P: ApiPlatform> {
++    platform: Arc<P>,
++    region: Arc<Region>,
++    shown: Arc<Shown>,
++    presented: Arc<Presented<P>>,
++    screen: Arc<dyn Screen>,
++    displays: u32,
++}
++
++/// Starts the exporter of display 0 where `REIMS_VGPU_EXPORT_SOCKET` names a path (the module
++/// doc); nothing otherwise.
++pub(crate) fn serve<P: ApiPlatform + 'static>(
++    platform: &Arc<P>,
++    region: &Arc<Region>,
++    shown: &Arc<Shown>,
++    presented: &Arc<Presented<P>>,
++    screen: Arc<dyn Screen>,
++    displays: u32,
++) {
++    let Some(path) = std::env::var_os("REIMS_VGPU_EXPORT_SOCKET").filter(|p| !p.is_empty()) else {
++        return;
++    };
++    let _ = std::fs::remove_file(&path);
++    let listener = match bind_seqpacket(std::path::Path::new(&path)) {
++        Ok(l) => l,
++        Err(error) => {
++            log::warn!(target: "reims_vgpu::graphics", "wsm export: no socket at {path:?}: {error}");
++            return;
++        }
++    };
++    let shared = Shared {
++        platform: Arc::clone(platform),
++        region: Arc::clone(region),
++        shown: Arc::clone(shown),
++        presented: Arc::clone(presented),
++        screen,
++        displays,
++    };
++    log::info!(target: "reims_vgpu::graphics", "wsm export: display 0's frames as dma-bufs at {path:?}");
++    let spawned = std::thread::Builder::new()
++        .name("rvg-export".into())
++        .spawn(move || {
++            let draw = std::sync::OnceLock::new();
++            loop {
++                let Some(client) = accept(&listener) else { continue };
++                log::info!(target: "reims_vgpu::graphics", "wsm export: a client connected");
++                let ended = client_loop(&shared, &draw, &client);
++                log::info!(target: "reims_vgpu::graphics", "wsm export: the client left ({ended})");
++                if Arc::strong_count(&shared.presented) == 1 {
++                    // The device is gone.
++                    return;
++                }
++            }
++        });
++    if let Err(error) = spawned {
++        log::warn!(target: "reims_vgpu::graphics", "wsm export: no thread: {error}");
++    }
++}
++
++/// One client's frames until it leaves; why it ended.
++fn client_loop<P: ApiPlatform>(
++    s: &Shared<P>,
++    draw: &std::sync::OnceLock<Option<ScanoutDraw<P>>>,
++    client: &OwnedFd,
++) -> String {
++    let mut set: Option<Set<P>> = None;
++    let mut sent = u64::MAX;
++    let mut last = Instant::now() - AT_LEAST;
++    loop {
++        let mode = offered_in_room(s.screen.mode(), s.displays);
++        let (width, height) = (mode.width, mode.height);
++        if set.as_ref().is_none_or(|t| t.size != (width, height)) {
++            let made = crate::entry::run(|_| {
++                let draw = draw
++                    .get_or_init(|| ScanoutDraw::for_reads(Arc::clone(&s.platform), &s.region, &s.shown, &s.presented))
++                    .as_ref()?;
++                Set::new(draw, width, height)
++            });
++            let Some(made) = made else { return "the platform made no exported surface".into() };
++            if let Err(error) = made.send(client) {
++                return format!("send: {error}");
++            }
++            log::info!(
++                target: "reims_vgpu::graphics",
++                "wsm export: {BUFFERS} dma-bufs of {width}x{height}, stride {}, {}",
++                made.stride,
++                if made.in_place { "in place" } else { "copied (rt's copy form)" }
++            );
++            set = Some(made);
++            sent = u64::MAX;
++            continue;
++        }
++        let Some(t) = set.as_ref() else { continue };
++        let mut ask = [0u8; 4];
++        match recv(client, &mut ask) {
++            Ok(4) => {}
++            Ok(0) => return "closed".into(),
++            Ok(n) => return format!("a short ask ({n} bytes)"),
++            Err(error) => return format!("recv: {error}"),
++        }
++        let index = u32::from_le_bytes(ask) as usize;
++        if index >= BUFFERS {
++            return format!("an ask for buffer {index}");
++        }
++        // Wait for something new: a present, the scanout's refresh, a change of the mode.
++        let period = Duration::from_nanos(mode.period_ns().max(1_000_000));
++        let presents = loop {
++            let now = s.presented.shows.load(Ordering::Acquire);
++            // No IOSurface shown: the scanout, which the guest writes in place, unannounced.
++            let scanout = s.presented.surface_id.load(Ordering::Acquire) == 0;
++            let resized = offered_in_room(s.screen.mode(), s.displays);
++            if (resized.width, resized.height) != t.size {
++                break None;
++            }
++            if now != sent || (scanout && last.elapsed() >= period) || last.elapsed() >= AT_LEAST {
++                break Some(now);
++            }
++            std::thread::sleep(Duration::from_micros(500));
++        };
++        let Some(presents) = presents else { continue };
++        let started = Instant::now();
++        let drawn = crate::entry::run(|_| {
++            let draw = draw.get()?.as_ref()?;
++            t.draw(draw, index)
++        });
++        if drawn.is_none() {
++            log::warn!(target: "reims_vgpu::graphics", "wsm export: a draw failed; the client keeps its frame");
++        }
++        let micros = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
++        let mut msg = Vec::with_capacity(20);
++        msg.extend_from_slice(&MAGIC_FRAME.to_le_bytes());
++        msg.extend_from_slice(&(index as u32).to_le_bytes());
++        msg.extend_from_slice(&presents.to_le_bytes());
++        msg.extend_from_slice(&micros.to_le_bytes());
++        if let Err(error) = send(client, &msg, &[]) {
++            return format!("send: {error}");
++        }
++        sent = presents;
++        last = Instant::now();
++    }
++}
++
++/// A client's exported surfaces.
++struct Set<P: ApiPlatform> {
++    size: (u32, u32),
++    surfaces: Vec<ExportedSurface<P>>,
++    stride: u32,
++    offset: u32,
++    in_place: bool,
++}
++
++impl<P: ApiPlatform> Set<P> {
++    fn new(draw: &ScanoutDraw<P>, width: u32, height: u32) -> Option<Set<P>> {
++        let plane = [SurfacePlaneDesc {
++            pixel_format: BGRA8_UNORM,
++            width: u64::from(width),
++            height: u64::from(height),
++            usage: USAGE,
++            rows_below: 0,
++        }];
++        let desc = SurfaceDesc {
++            handle: SurfaceHandle::DmaBuf,
++            // What GPUs' linear images ask of a pitch.
++            pitch_multiple: 256,
++            start_multiple: 1,
++            planes: &plane,
++        };
++        let mut surfaces = Vec::with_capacity(BUFFERS);
++        for _ in 0..BUFFERS {
++            surfaces.push(no_catch(draw.device.new_exported_surface(OnFault::Die, &desc))?);
++        }
++        let layout = *surfaces[0].memory.layout().first()?;
++        Some(Set {
++            size: (width, height),
++            in_place: surfaces[0].memory.in_place(),
++            stride: u32::try_from(layout.row_pitch).ok()?,
++            offset: u32::try_from(layout.offset).ok()?,
++            surfaces,
++        })
++    }
++
++    /// The `BUFS` message and its fds.
++    fn send(&self, client: &OwnedFd) -> Result<(), IoError> {
++        let mut fds = Vec::with_capacity(BUFFERS);
++        for s in &self.surfaces {
++            fds.push(s.memory.export().map_err(IoError::other)?.fd);
++        }
++        let mut msg = Vec::with_capacity(36);
++        for v in [MAGIC_BUFS, self.size.0, self.size.1, XRGB8888] {
++            msg.extend_from_slice(&v.to_le_bytes());
++        }
++        msg.extend_from_slice(&MOD_LINEAR.to_le_bytes());
++        for v in [self.stride, self.offset, BUFFERS as u32] {
++            msg.extend_from_slice(&v.to_le_bytes());
++        }
++        let raw: Vec<i32> = fds.iter().map(AsRawFd::as_raw_fd).collect();
++        send(client, &msg, &raw)
++    }
++
++    /// The display drawn into buffer `index`, waited for on the GPU; `None` where the platform
++    /// refused it.
++    fn draw(&self, draw: &ScanoutDraw<P>, index: usize) -> Option<()> {
++        let surface = self.surfaces.get(index)?;
++        let texture = surface.planes.first()?;
++        // The compositor read it since the last draw.
++        let _ = surface.memory.external_writes_done();
++        let whole = PixelRect { x: 0, y: 0, width: u64::from(self.size.0), height: u64::from(self.size.1) };
++        let status = draw.scoped(|| {
++            let (command_buffer, hold) = draw.encode_shown(texture, whole)?;
++            no_catch(command_buffer.commit(OnFault::Die));
++            no_catch(command_buffer.wait_until_completed(OnFault::Die));
++            drop(hold);
++            Some(command_buffer.status())
++        })?;
++        (status != CommandBufferStatus::ERROR).then_some(())
++    }
++}
++
++fn bind_seqpacket(path: &std::path::Path) -> Result<OwnedFd, IoError> {
++    // std has no SOCK_SEQPACKET listener: bind one by hand, then hand its fd around as an OwnedFd.
++    use std::os::fd::FromRawFd;
++    use std::os::unix::ffi::OsStrExt;
++    // SAFETY: plain socket calls on a zeroed sockaddr_un whose path is checked to fit.
++    unsafe {
++        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
++        if fd < 0 {
++            return Err(IoError::last_os_error());
++        }
++        let fd = OwnedFd::from_raw_fd(fd);
++        let mut addr: libc::sockaddr_un = std::mem::zeroed();
++        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
++        let bytes = path.as_os_str().as_bytes();
++        if bytes.len() >= addr.sun_path.len() {
++            return Err(IoError::new(ErrorKind::InvalidInput, "socket path too long"));
++        }
++        for (d, b) in addr.sun_path.iter_mut().zip(bytes) {
++            *d = *b as libc::c_char;
++        }
++        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
++        if libc::bind(fd.as_raw_fd(), (&raw const addr).cast(), len) != 0
++            || libc::listen(fd.as_raw_fd(), 1) != 0
++        {
++            return Err(IoError::last_os_error());
++        }
++        Ok(fd)
++    }
++}
++
++fn accept(listener: &OwnedFd) -> Option<OwnedFd> {
++    use std::os::fd::FromRawFd;
++    // SAFETY: accept on our listening socket; the fd is owned from here on.
++    let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
++    if fd < 0 {
++        std::thread::sleep(Duration::from_millis(100));
++        return None;
++    }
++    Some(unsafe { OwnedFd::from_raw_fd(fd) })
++}
++
++fn recv(fd: &OwnedFd, buf: &mut [u8]) -> Result<usize, IoError> {
++    loop {
++        // SAFETY: a read into our buffer.
++        let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
++        if n >= 0 {
++            return Ok(n as usize);
++        }
++        let error = IoError::last_os_error();
++        if error.kind() != ErrorKind::Interrupted {
++            return Err(error);
++        }
++    }
++}
++
++/// One packet, with `fds` as `SCM_RIGHTS`.
++fn send(fd: &OwnedFd, msg: &[u8], fds: &[i32]) -> Result<(), IoError> {
++    // SAFETY: sendmsg with an iovec over `msg` and a control buffer sized for `fds`.
++    unsafe {
++        let mut iov = libc::iovec { iov_base: msg.as_ptr() as *mut _, iov_len: msg.len() };
++        let mut hdr: libc::msghdr = std::mem::zeroed();
++        hdr.msg_iov = &raw mut iov;
++        hdr.msg_iovlen = 1;
++        let space = libc::CMSG_SPACE(std::mem::size_of_val(fds) as u32) as usize;
++        let mut control = vec![0u8; space.max(1)];
++        if !fds.is_empty() {
++            hdr.msg_control = control.as_mut_ptr().cast();
++            hdr.msg_controllen = space as _;
++            let c = libc::CMSG_FIRSTHDR(&raw const hdr);
++            (*c).cmsg_level = libc::SOL_SOCKET;
++            (*c).cmsg_type = libc::SCM_RIGHTS;
++            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
++            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast::<i32>(), fds.len());
++        }
++        if libc::sendmsg(fd.as_raw_fd(), &raw const hdr, libc::MSG_NOSIGNAL) < 0 {
++            return Err(IoError::last_os_error());
++        }
++    }
++    Ok(())
++}

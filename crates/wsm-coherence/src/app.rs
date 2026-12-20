@@ -9,6 +9,7 @@
 //! free shm buffer, committed with buffer damage limited to that part, and paced by frame callbacks
 //! (at most one commit per window per compositor frame).
 use crate::geom::{self, GWin, HostWin, Ssh};
+use crate::gpu;
 use crate::keys;
 use crate::rfb::{self, Fb, Rect};
 use anyhow::{Context, Result};
@@ -21,10 +22,50 @@ use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_keyboar
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, backend::ObjectId, delegate_noop, Proxy};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 /// The desktop-mode surface's key (guest window ids are 32-bit).
 const DESKTOP_KEY: u64 = u64::MAX;
+/// The GPU frames' wl_buffers (`gpu`): the key in their user data.
+const GPU_KEY: u64 = u64::MAX - 1;
+
+/// reims-vgpu's dma-buf frames for the desktop surface (`gpu`): no read-back, no VNC frames.
+struct Gpu {
+    sock: OwnedFd,
+    size: (i32, i32),
+    /// One per exported buffer, once the compositor made it (`Created`).
+    bufs: Vec<Option<wl_buffer::WlBuffer>>,
+    /// Held by the compositor (attached and not yet released).
+    busy: Vec<bool>,
+    /// A drawn frame not attached yet.
+    ready: Option<usize>,
+    /// The buffer the exporter is drawing into.
+    asked: Option<usize>,
+    frames: u64,
+    presents: u64,
+    worst_draw_us: u32,
+}
+
+impl Gpu {
+    fn live(&self) -> bool { !self.bufs.is_empty() && self.bufs.iter().all(Option::is_some) }
+
+    /// Ask the exporter for the next frame in a buffer nobody holds.
+    fn ask(&mut self) -> Result<()> {
+        if !self.live() || self.asked.is_some() || self.ready.is_some() { return Ok(()); }
+        if let Some(i) = (0..self.bufs.len()).find(|&i| !self.busy[i]) {
+            gpu::ask(&self.sock, i)?;
+            self.asked = Some(i);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        for b in self.bufs.iter().flatten() { b.destroy(); }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Apps, Desktop }
@@ -93,6 +134,8 @@ pub struct State {
     wm: xdg_wm_base::XdgWmBase,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
+    dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+    gpu: Option<Gpu>,
     /// Every output and its name (wl_output v4 `name`), to put the desktop layer on the right one.
     outputs: Vec<(wl_output::WlOutput, String)>,
     /// The monitor the guest desktop is sized for (`monitor` in config.toml, else the focused one).
@@ -168,7 +211,7 @@ impl State {
 
     /// Reconcile host windows with the guest's current layout.
     fn apply_layout(&mut self, qh: &QueueHandle<Self>) {
-        let (sw, sh) = { let f = self.fb.lock().unwrap(); (f.w, f.h) };
+        let (sw, sh) = self.desktop_size();
         let layout = match self.mode {
             Mode::Apps => geom::layout(&self.guest, Rect::new(0, 0, sw, sh)),
             Mode::Desktop if sw > 0 && sh > 0 => vec![HostWin {
@@ -256,6 +299,89 @@ impl State {
         }
     }
 
+    /// The macOS screen's size: the GPU frames' while they come, else the VNC framebuffer's.
+    fn desktop_size(&self) -> (i32, i32) {
+        match &self.gpu {
+            Some(g) if g.live() => g.size,
+            _ => { let f = self.fb.lock().unwrap(); (f.w, f.h) }
+        }
+    }
+
+    /// The exporter's new buffers: each becomes a wl_buffer of the compositor's (`Created`).
+    fn gpu_bufs(&mut self, b: gpu::Bufs, qh: &QueueHandle<Self>) -> Result<()> {
+        let dm = self.dmabuf.as_ref().context("the compositor has no zwp_linux_dmabuf_v1")?;
+        let g = self.gpu.as_mut().context("no exporter")?;
+        for old in g.bufs.drain(..).flatten() { old.destroy(); }
+        log::info!("GPU frames: {} dma-bufs of {}x{} (fourcc {:#x}, modifier {:#x}, stride {})", b.fds.len(), b.width, b.height, b.fourcc, b.modifier, b.stride);
+        g.size = (b.width, b.height);
+        g.bufs = vec![None; b.fds.len()];
+        g.busy = vec![false; b.fds.len()];
+        (g.ready, g.asked) = (None, None);
+        for (i, fd) in b.fds.iter().enumerate() {
+            let p = dm.create_params(qh, i);
+            p.add(fd.as_fd(), 0, b.offset, b.stride, (b.modifier >> 32) as u32, b.modifier as u32);
+            p.create(b.width, b.height, b.fourcc, zwp_linux_buffer_params_v1::Flags::empty());
+        }
+        Ok(())
+    }
+
+    /// What the exporter said, until nothing waits; the exporter dropped (VNC frames again) on
+    /// any error.
+    fn gpu_read(&mut self, qh: &QueueHandle<Self>) {
+        loop {
+            let Some(g) = self.gpu.as_mut() else { return };
+            let msg = match gpu::recv(&g.sock, true) {
+                Ok(Some(m)) => m,
+                Ok(None) => return,
+                Err(e) => { self.gpu_lost(&format!("{e:#}")); return; }
+            };
+            match msg {
+                gpu::Msg::Bufs(b) => if let Err(e) = self.gpu_bufs(b, qh) { self.gpu_lost(&format!("{e:#}")); return; },
+                gpu::Msg::Frame { index, presents, micros } => {
+                    if g.asked != Some(index) { let why = format!("a frame in buffer {index}, not the one asked ({:?})", g.asked); self.gpu_lost(&why); return; }
+                    g.asked = None;
+                    g.ready = Some(index);
+                    g.frames += 1;
+                    g.presents = presents;
+                    g.worst_draw_us = g.worst_draw_us.max(micros);
+                    if let Some(w) = self.wins.get_mut(&DESKTOP_KEY) { w.dirty = Rect::new(0, 0, w.host.rect.w, w.host.rect.h); }
+                }
+            }
+        }
+    }
+
+    /// Back to VNC frames.
+    fn gpu_lost(&mut self, why: &str) {
+        if self.gpu.take().is_some() {
+            log::warn!("GPU frames stopped ({why}); the desktop takes VNC frames again");
+            self.rfb.set_paused(false);
+            if let Some(w) = self.wins.get_mut(&DESKTOP_KEY) { w.shm = None; w.dirty = Rect::new(0, 0, w.host.rect.w, w.host.rect.h); }
+        }
+    }
+
+    /// The desktop surface shows the next GPU frame: true where GPU frames drive it (the shm path
+    /// then stays out of it).
+    fn render_gpu(&mut self, qh: &QueueHandle<Self>) -> bool {
+        let Some(g) = self.gpu.as_mut() else { return false };
+        if !g.live() || self.mode != Mode::Desktop { return false; }
+        let Some(win) = self.wins.get_mut(&DESKTOP_KEY) else { return true };
+        if (win.host.rect.w, win.host.rect.h) != g.size { return true; }
+        if win.configured && !win.frame_pending && let Some(i) = g.ready.take() {
+            let Some(buf) = g.bufs[i].as_ref() else { return true };
+            win.surface.attach(Some(buf), 0, 0);
+            win.surface.damage_buffer(0, 0, g.size.0, g.size.1);
+            win.surface.frame(qh, DESKTOP_KEY);
+            win.surface.commit();
+            win.frame_pending = true;
+            win.dirty = Rect::default();
+            win.shm = None;
+            g.busy[i] = true;
+            self.commits += 1;
+        }
+        if let Err(e) = g.ask() { self.gpu_lost(&format!("{e:#}")); }
+        true
+    }
+
     fn take_damage(&mut self) {
         let damage: Vec<Rect> = std::mem::take(&mut self.fb.lock().unwrap().damage);
         if damage.is_empty() { return; }
@@ -269,8 +395,10 @@ impl State {
     }
 
     fn render(&mut self, qh: &QueueHandle<Self>) {
+        let gpu = self.render_gpu(qh);
         let keys: Vec<u64> = self.wins.keys().copied().collect();
         for k in keys {
+            if gpu && k == DESKTOP_KEY { continue; }
             let ready = self.wins.get(&k).is_some_and(|w| w.configured && !w.frame_pending && !w.dirty.is_empty());
             if !ready { continue; }
             if self.wins[&k].shm.is_none() {
@@ -337,6 +465,8 @@ impl State {
         self.ptr_win = None;
         for q in std::mem::take(&mut self.pressed) { self.rfb.key(false, q); }
         self.mode = mode;
+        // Per-app windows crop the VNC framebuffer; the desktop takes the GPU's frames where it can.
+        if self.gpu.as_ref().is_some_and(Gpu::live) { self.rfb.set_paused(mode == Mode::Desktop); }
         self.apply_layout(qh);
     }
 
@@ -439,13 +569,44 @@ delegate_noop!(State: ignore wp_viewporter::WpViewporter);
 delegate_noop!(State: ignore wp_viewport::WpViewport);
 
 impl Dispatch<wl_buffer::WlBuffer, (u64, usize)> for State {
-    fn event(s: &mut Self, _: &wl_buffer::WlBuffer, e: wl_buffer::Event, d: &(u64, usize), _: &Connection, qh: &QueueHandle<Self>) {
+    fn event(s: &mut Self, buf: &wl_buffer::WlBuffer, e: wl_buffer::Event, d: &(u64, usize), _: &Connection, qh: &QueueHandle<Self>) {
         if let wl_buffer::Event::Release = e {
-            if let Some(shm) = s.wins.get_mut(&d.0).and_then(|w| w.shm.as_mut()) { shm.busy[d.1] = false; }
+            if d.0 == GPU_KEY {
+                if let Some(g) = s.gpu.as_mut() && let Some(i) = g.bufs.iter().position(|b| b.as_ref() == Some(buf)) { g.busy[i] = false; }
+            } else if let Some(shm) = s.wins.get_mut(&d.0).and_then(|w| w.shm.as_mut()) { shm.busy[d.1] = false; }
             s.render(qh);
         }
     }
 }
+
+impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, usize> for State {
+    fn event(s: &mut Self, p: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, e: zwp_linux_buffer_params_v1::Event, i: &usize, _: &Connection, qh: &QueueHandle<Self>) {
+        match e {
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => {
+                p.destroy();
+                match s.gpu.as_mut() {
+                    Some(g) if *i < g.bufs.len() => {
+                        g.bufs[*i] = Some(buffer);
+                        if g.live() {
+                            log::info!("GPU frames: the compositor took the {} dma-bufs; in desktop mode VNC carries input only", g.bufs.len());
+                            s.rfb.set_paused(s.mode == Mode::Desktop);
+                            s.apply_layout(qh);
+                            s.render(qh);
+                        }
+                    }
+                    _ => buffer.destroy(),
+                }
+            }
+            zwp_linux_buffer_params_v1::Event::Failed => { p.destroy(); s.gpu_lost("the compositor refused a dma-buf"); }
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(State, zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (wl_buffer::WlBuffer, (GPU_KEY, 0)),
+    ]);
+}
+
+delegate_noop!(State: ignore zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1);
 
 impl Dispatch<wl_callback::WlCallback, u64> for State {
     fn event(s: &mut Self, _: &wl_callback::WlCallback, e: wl_callback::Event, key: &u64, _: &Connection, qh: &QueueHandle<Self>) {
@@ -557,6 +718,8 @@ pub struct Opts {
     /// Keep the host's cursor over macOS surfaces: macOS on reims-vgpu uses a hardware cursor, which
     /// never reaches the VNC framebuffer, so hiding the host's left no cursor at all.
     pub host_cursor: bool,
+    /// reims-vgpu's dma-buf exporter (`gpu`): the desktop's frames from there, VNC for input only.
+    pub gpu: Option<std::path::PathBuf>,
 }
 
 pub fn run(o: Opts) -> Result<()> {
@@ -596,6 +759,8 @@ pub fn run(o: Opts) -> Result<()> {
         wm: globals.bind(&qh, 1..=6, ())?,
         layer_shell: globals.bind(&qh, 1..=4, ()).ok(),
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+        dmabuf: globals.bind(&qh, 3..=3, ()).ok(),
+        gpu: None,
         outputs: Vec::new(),
         desktop_output: if o.fake.is_some() { None } else { wsm_core::hypr::guest_monitor_name() },
         in_hypr: o.fake.is_none() && wsm_core::hypr::available(),
@@ -613,7 +778,18 @@ pub fn run(o: Opts) -> Result<()> {
     }
     if !s.outputs.is_empty() { queue.roundtrip(&mut s)?; }
     log::debug!("outputs: {:?}; desktop on {:?}", s.outputs.iter().map(|o| &o.1).collect::<Vec<_>>(), s.desktop_output);
+    if let Some(path) = &o.gpu {
+        match gpu::connect(path) {
+            Ok(sock) if s.dmabuf.is_some() => {
+                log::info!("GPU frames from {}", path.display());
+                s.gpu = Some(Gpu { sock, size: (0, 0), bufs: Vec::new(), busy: Vec::new(), ready: None, asked: None, frames: 0, presents: 0, worst_draw_us: 0 });
+            }
+            Ok(_) => log::warn!("the compositor has no zwp_linux_dmabuf_v1: VNC frames"),
+            Err(e) => log::info!("no GPU frames ({e:#}): VNC frames"),
+        }
+    }
     let (t0, mut tstat, mut last_updates, mut last_commits, mut dumped) = (Instant::now(), Instant::now(), 0u64, 0u64, false);
+    let (mut last_frames, mut last_presents) = (0u64, 0u64);
     loop {
         queue.dispatch_pending(&mut s)?;
         // A full socket (a burst of frames while the compositor is busy) is WouldBlock: what is
@@ -627,7 +803,8 @@ pub fn run(o: Opts) -> Result<()> {
             let ts = rustix::event::Timespec { tv_sec: 0, tv_nsec: 250_000_000 };
             let (wl_ready, _) = {
                 let wl_fd = guard.connection_fd();
-                let mut fds = [PollFd::new(&wl_fd, PollFlags::IN), PollFd::new(&wake_rx, PollFlags::IN)];
+                let mut fds = vec![PollFd::new(&wl_fd, PollFlags::IN), PollFd::new(&wake_rx, PollFlags::IN)];
+                if let Some(g) = &s.gpu { fds.push(PollFd::new(&g.sock, PollFlags::IN)); }
                 let _ = poll(&mut fds, Some(&ts));
                 (fds[0].revents().contains(PollFlags::IN), fds[1].revents().contains(PollFlags::IN))
             };
@@ -641,6 +818,7 @@ pub fn run(o: Opts) -> Result<()> {
         let mut b = [0u8; 256];
         while std::io::Read::read(&mut &wake_rx, &mut b).is_ok_and(|n| n > 0) {}
         queue.dispatch_pending(&mut s)?;
+        s.gpu_read(&qh);
         let cmds: Vec<String> = std::mem::take(&mut *commands.lock().unwrap());
         for c in cmds {
             match c.as_str() {
@@ -652,7 +830,7 @@ pub fn run(o: Opts) -> Result<()> {
         if let Some(g) = update { s.guest = g; s.apply_layout(&qh); }
         // Desktop mode follows the framebuffer: created on the first frame, resized with the guest.
         if s.mode == Mode::Desktop {
-            let (w, h) = { let f = fb.lock().unwrap(); (f.w, f.h) };
+            let (w, h) = s.desktop_size();
             if s.wins.get(&DESKTOP_KEY).is_none_or(|d| (d.host.rect.w, d.host.rect.h) != (w, h)) && w > 0 { s.apply_layout(&qh); }
         }
         s.take_damage();
@@ -670,8 +848,13 @@ pub fn run(o: Opts) -> Result<()> {
         if tstat.elapsed() >= period {
             let u = fb.lock().unwrap().updates;
             let secs = tstat.elapsed().as_secs_f64();
-            let line = format!("{} windows, {:.0} display updates/s, {:.0} commits/s, slowest frame copy {:.1} ms",
+            let mut line = format!("{} windows, {:.0} display updates/s, {:.0} commits/s, slowest frame copy {:.1} ms",
                 s.wins.len(), (u - last_updates) as f64 / secs, (s.commits - last_commits) as f64 / secs, s.worst_render.as_secs_f64() * 1000.0);
+            if let Some(g) = s.gpu.as_mut() {
+                line += &format!("; GPU: {:.0} frames/s, guest {:.0} presents/s, slowest draw {:.2} ms",
+                    (g.frames - last_frames) as f64 / secs, g.presents.saturating_sub(last_presents) as f64 / secs, g.worst_draw_us as f64 / 1000.0);
+                (last_frames, last_presents, g.worst_draw_us) = (g.frames, g.presents, 0);
+            }
             if o.stats { eprintln!("wsm-coherence: {line}"); }
             log::debug!("{line}");
             if s.worst_render > Duration::from_millis(12) {

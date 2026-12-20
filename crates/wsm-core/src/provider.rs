@@ -478,6 +478,13 @@ pub fn spawn(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) -> Re
     for (k, v) in build_env(m, rt, &d.logs()) {
         cmd.env(k, v);
     }
+    // packaging/arch/reims/gpu-export.patch: display 0's frames as dma-bufs for wsm-coherence
+    // (`--gpu`), with no read-back into QEMU and no VNC frames. An unpatched build ignores it.
+    #[cfg(target_os = "linux")]
+    if m.gpu && !crate::config::load().gpu_window {
+        let _ = std::fs::remove_file(d.gpu_sock());
+        cmd.env("REIMS_VGPU_EXPORT_SOCKET", d.gpu_sock());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

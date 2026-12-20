@@ -48,7 +48,14 @@ impl Fb {
     }
 }
 
-pub struct Client { w: Arc<Mutex<UnixStream>> }
+pub struct Client {
+    w: Arc<Mutex<UnixStream>>,
+    /// No new update requests while set (GPU frames come another way: `gpu`); `owed` notes the one
+    /// held back.
+    paused: Arc<std::sync::atomic::AtomicBool>,
+    owed: Arc<std::sync::atomic::AtomicBool>,
+    fb: Arc<Mutex<Fb>>,
+}
 
 fn read_u16(s: &mut impl Read) -> Result<u16> { let mut b = [0; 2]; s.read_exact(&mut b)?; Ok(u16::from_be_bytes(b)) }
 fn read_u32(s: &mut impl Read) -> Result<u32> { let mut b = [0; 4]; s.read_exact(&mut b)?; Ok(u32::from_be_bytes(b)) }
@@ -99,18 +106,34 @@ impl Client {
         update_request(&mut s, false, w, h)?;
         let writer = Arc::new(Mutex::new(s.try_clone()?));
         let w2 = writer.clone();
+        let (paused, owed) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let (p2, o2, fb2) = (paused.clone(), owed.clone(), fb.clone());
         std::thread::spawn(move || {
-            if let Err(e) = reader(s, fb, w2, wake) {
+            if let Err(e) = reader(s, fb2, w2, &p2, &o2, wake) {
                 log::error!("display stream from QEMU ended: {e:#} (the VM stopped or was suspended)");
                 log::logger().flush();
                 eprintln!("wsm-coherence: display stream ended: {e:#}");
                 std::process::exit(2);
             }
         });
-        Ok(Client { w: writer })
+        Ok(Client { w: writer, paused, owed, fb })
     }
 
     fn send(&self, m: &[u8]) { let _ = self.w.lock().unwrap().write_all(m); }
+
+    /// Stop asking for frames (the GPU's come another way), or ask again: for the whole screen,
+    /// since nothing of it was read meanwhile.
+    pub fn set_paused(&self, on: bool) {
+        use std::sync::atomic::Ordering;
+        self.paused.store(on, Ordering::SeqCst);
+        // Asked whether or not one was owed: a request racing the reader's check is harmless,
+        // a lost one would leave the screen still.
+        if !on {
+            self.owed.store(false, Ordering::SeqCst);
+            let (w, h) = { let f = self.fb.lock().unwrap(); (f.w, f.h) };
+            let _ = update_request(&mut self.w.lock().unwrap(), false, w, h);
+        }
+    }
 
     /// Absolute pointer (QEMU routes it to the USB tablet). Mask bits: 0 left, 1 middle, 2 right,
     /// 3/4 wheel up/down, 5/6 wheel left/right.
@@ -131,7 +154,8 @@ impl Client {
     }
 }
 
-fn reader(mut s: UnixStream, fb: Arc<Mutex<Fb>>, w: Arc<Mutex<UnixStream>>, wake: impl Fn()) -> Result<()> {
+fn reader(mut s: UnixStream, fb: Arc<Mutex<Fb>>, w: Arc<Mutex<UnixStream>>, paused: &std::sync::atomic::AtomicBool,
+          owed: &std::sync::atomic::AtomicBool, wake: impl Fn()) -> Result<()> {
     let mut row = Vec::new();
     loop {
         let mut t = [0u8; 1];
@@ -167,8 +191,9 @@ fn reader(mut s: UnixStream, fb: Arc<Mutex<Fb>>, w: Arc<Mutex<UnixStream>>, wake
                 }
                 let (fw, fh) = { let mut f = fb.lock().unwrap(); f.updates += 1; (f.w, f.h) };
                 wake();
-                // Pipelined: ask for the next incremental update right away.
-                update_request(&mut w.lock().unwrap(), true, fw, fh)?;
+                // Pipelined: ask for the next incremental update right away, unless paused.
+                use std::sync::atomic::Ordering;
+                if paused.load(Ordering::SeqCst) { owed.store(true, Ordering::SeqCst); } else { update_request(&mut w.lock().unwrap(), true, fw, fh)?; }
             }
             1 => { skip(&mut s, 3)?; let n = read_u16(&mut s)?; skip(&mut s, n as u64 * 6)?; }
             2 => {}

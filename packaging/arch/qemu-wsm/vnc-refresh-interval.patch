@@ -1,5 +1,5 @@
 diff --git a/ui/vnc.c b/ui/vnc.c
-index 10acb3e..335387b 100644
+index 10acb3e..cb43f69 100644
 --- a/ui/vnc.c
 +++ b/ui/vnc.c
 @@ -58,9 +58,38 @@
@@ -43,7 +43,32 @@ index 10acb3e..335387b 100644
  static const struct timeval VNC_REFRESH_STATS = { 0, 500000 };
  static const struct timeval VNC_REFRESH_LOSSY = { 2, 0 };
  
-@@ -3294,9 +3323,20 @@ static void vnc_refresh(DisplayChangeListener *dcl)
+@@ -3277,6 +3306,24 @@ static void vnc_refresh(DisplayChangeListener *dcl)
+         return;
+     }
+ 
++    if (vnc_refresh_max_ms != GUI_REFRESH_INTERVAL_IDLE) {
++        bool asked = false;
++
++        QTAILQ_FOREACH(vs, &vd->clients, next) {
++            asked |= vs->update != VNC_STATE_UPDATE_NONE;
++        }
++        if (!asked) {
++            /*
++             * No client asks for a frame: wsm-coherence shows the GPU's own
++             * frames and asks again only if those stop. Reading one (a GPU
++             * device's read-back) would be work for nothing; stay at the fast
++             * rate so that an ask is answered at once.
++             */
++            qemu_console_listener_set_refresh(&vd->dcl, VNC_REFRESH_INTERVAL_BASE);
++            return;
++        }
++    }
++
+     qemu_console_hw_update(vd->dcl.con);
+ 
+     if (vnc_trylock_display(vd)) {
+@@ -3294,9 +3341,20 @@ static void vnc_refresh(DisplayChangeListener *dcl)
  
      if (has_dirty && rects) {
          vd->dcl.update_interval /= 2;

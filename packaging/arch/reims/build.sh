@@ -95,6 +95,22 @@ else
     headless=stock
 fi
 
+# wsm's GPU export patch (after headless-mode, whose graphics.rs it continues): with
+# REIMS_VGPU_EXPORT_SOCKET set, display 0's frames go to wsm-coherence as dma-bufs, so the macOS
+# desktop reaches the monitor's rate with no read-back into QEMU and no VNC frames.
+gpatch=$here/gpu-export.patch
+[[ -f $gpatch ]] || gpatch=/usr/share/wsm/reims/gpu-export.patch
+# The patch adds this file; the checkout above leaves an earlier run's copy, untracked, in place.
+xfile=crates/reims-vgpu/src/graphics/export.rs
+git -C "$src" ls-files --error-unmatch "$xfile" >/dev/null 2>&1 || rm -f "$src/$xfile"
+if [[ $headless == patched && -f $gpatch ]] && (cd "$src" && patch -p1 --dry-run -s <"$gpatch" >/dev/null 2>&1); then
+    (cd "$src" && patch -p1 -s <"$gpatch")
+    export_frames=patched
+else
+    echo "note: wsm's GPU export patch does not apply to this reims-vgpu; the desktop's frames go through VNC"
+    export_frames=stock
+fi
+
 say "building reims-vgpu $commit (the Vulkan library, then QEMU; 10-30 minutes the first time)"
 # QEMU_CONFIGURE reaches QEMU's configure (the Makefile adds --target-list and --enable-reims-vgpu).
 # Every audio backend wsm can pick, GTK off (the device's frames reach wsm over VNC), our prefix.
@@ -115,8 +131,8 @@ install -m755 "$build/reims-vgpu-compile" "$tmp/bin/reims-vgpu-compile"
 install -m644 "$src/firmware/prebuilt/ReimsGraphics.rom" "$tmp/ReimsGraphics.rom"
 mkdir -p "$tmp/kexts"
 cp -a "$src/guest/prebuilt/set.toml" "$src"/guest/prebuilt/*.kext "$tmp/kexts/"
-printf '{\n  "reims": "%s",\n  "repo": "%s",\n  "vnc_refresh": "%s",\n  "headless_mode": "%s",\n  "built": "%s"\n}\n' \
-    "$commit" "$REPO" "$vnc" "$headless" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp/build.json"
+printf '{\n  "reims": "%s",\n  "repo": "%s",\n  "vnc_refresh": "%s",\n  "headless_mode": "%s",\n  "gpu_export": "%s",\n  "built": "%s"\n}\n' \
+    "$commit" "$REPO" "$vnc" "$headless" "$export_frames" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp/build.json"
 rm -rf "$dest.old"
 [[ -e $dest ]] && mv "$dest" "$dest.old"
 mv "$tmp" "$dest"

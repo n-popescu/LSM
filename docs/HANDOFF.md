@@ -281,13 +281,28 @@ H.264/HEVC encoder only helps with reims-vgpu (check whether it exposes a media 
 A cheaper start: only for windows that are actually occluded, with JPEG at 30 fps. Needs Screen
 Recording permission (see 2.4).
 
-### C. GPU frames without the read-back
+### C. GPU frames without the read-back (built; first macOS run pending)
 
-With reims-vgpu, every frame is rendered on the GPU, read back into QEMU's console surface and read
-again over VNC. Present directly instead: dma-buf export from the device (reims-vgpu's Vulkan
-images) into wsm-coherence as `zwp_linux_dmabuf_v1` buffers. This needs reims-vgpu-side work (a
-socket that hands out dma-buf fds per scanout); look at how its own window presents, then talk to
-upstream.
+The VNC path tops out well below 180 Hz at 2560x1440: each frame is drawn, copied to a staging
+buffer (a second GPU wait), copied into QEMU's console, compared and encoded by VNC, sent over a
+socket (~5.8 ms per 14.7 MB frame on loopback, measured) and copied again into shm, which Hyprland
+then uploads (wl_shm full-frame commits top out at 174-175/s on the 180 Hz monitor, measured).
+
+Now: `packaging/arch/reims/gpu-export.patch` adds `graphics/export.rs` to reims-vgpu. With
+`REIMS_VGPU_EXPORT_SOCKET` (wsm sets `<instance>/gpu.sock` for GPU instances without
+`gpu_window`) a thread draws display 0 into three exported linear BGRA8 dma-bufs and tells the
+client which one holds the next frame (wire format in the file's doc). wsm-coherence `--gpu SOCK`
+(`gpu.rs`) imports them with `zwp_linux_dmabuf_v1` and attaches them to the desktop surface,
+paced by frame callbacks; VNC then carries input only. In desktop mode coherence stops asking for
+VNC frames, and the patched VNC refresh skips the read-back while no client asks, so QEMU
+reads nothing. Apps mode still crops the VNC framebuffer.
+
+Measured without macOS: Hyprland presents a dma-buf at 180/s (linear and NVIDIA block-linear
+both imported, though Hyprland lists no LINEAR modifier); coherence with the real exporter in a
+bare QEMU runs at 176-178 frames/s. NVIDIA renders no linear image, so rt uses its copy form (a
+GPU-side copy into the dma-buf, microseconds). The stats line (`wsm-coherence --stats`, or
+coherence.log at debug every 10 s) shows `GPU: N frames/s, guest M presents/s, slowest draw`:
+with macOS running, guest presents/s is the rate macOS itself draws, the ceiling of the rest.
 
 ### D. Smaller items
 

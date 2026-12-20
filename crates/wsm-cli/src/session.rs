@@ -262,6 +262,7 @@ impl Agent {
         let mut cmd = Command::new(exe);
         if self.cfg.swap_ctrl_cmd { cmd.arg("--swap-ctrl-cmd"); }
         if self.gpu { cmd.arg("--host-cursor"); }
+        if self.gpu && d.gpu_sock().exists() { cmd.arg("--gpu").arg(d.gpu_sock()); }
         let mut child = cmd.arg("--vnc").arg(d.vnc_sock())
             .args(["--ssh-port", &self.target.1.to_string(), "--user", &self.target.0]).arg("--key").arg(&self.target.2)
             .args(["--mode", if mode == Mode::MacOs { "desktop" } else { "apps" }, "--control"])

@@ -76,8 +76,10 @@ pub fn start(name: &str, o: Opts) -> Result<i32> {
                     let log = std::fs::File::create(d.logs().join("viewer.log"))?;
                     use std::os::unix::process::CommandExt;
                     let gpu = crate::target_for(name).map(|(m, _)| m.gpu).unwrap_or(false);
+                    let gsock = d.gpu_sock();
                     let child = Command::new(&coh).arg("--vnc").arg(&sock).args(["--mode", "desktop", "--window"])
                         .args(gpu.then_some("--host-cursor"))
+                        .args(if gpu && gsock.exists() { vec!["--gpu".as_ref(), gsock.as_os_str()] } else { vec![] })
                         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).process_group(0).spawn()?;
                     log::info!("gui start '{name}': wsm-coherence desktop window (pid {})", child.id());
                     child.id()
