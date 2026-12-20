@@ -33,7 +33,7 @@ fn read_pid(p: &Path) -> Option<u32> {
 }
 
 /// QEMU's own command line says which display it runs (the CLI's environment may differ from wsmd's).
-fn qemu_has_gtk(pid: u32) -> bool {
+pub(crate) fn qemu_has_gtk(pid: u32) -> bool {
     std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|b| b.split(|&c| c == 0).any(|a| a.starts_with(b"gtk")))
 }
 
@@ -70,14 +70,25 @@ pub fn start(name: &str, o: Opts) -> Result<i32> {
                 let sock = d.vnc_sock();
                 let t = Instant::now();
                 while !sock.exists() && t.elapsed() < Duration::from_secs(10) { std::thread::sleep(Duration::from_millis(50)); }
-                let viewer = ["vncviewer", "xtigervncviewer"].into_iter().find_map(wsm_core::hostinfo::which)
-                    .context("no window display and no VNC viewer: install `qemu-ui-gtk` (window, full refresh rate) or `tigervnc`")?;
-                let mut c = Command::new(&viewer);
-                // Local socket: raw pixels beat any encoder's CPU cost; full colour, no resizing games.
-                c.arg(&sock).args(["-PreferredEncoding=raw", "-AutoSelect=0", "-FullColor=1", "-RemoteResize=0", "-Shared=1"]);
-                if o.fullscreen && !hypr::available() { c.arg("-FullScreen=1"); }
-                let p = spawn_detached(&mut c)?;
-                log::warn!("gui start '{name}': no QEMU GTK window, using {} over VNC (capped at ~33 fps; install qemu-ui-gtk)", viewer.display());
+                let coh = std::env::current_exe()?.with_file_name("wsm-coherence");
+                let p = if coh.exists() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    // Our own viewer: damage-only copies, follows the patched QEMU's refresh rate.
+                    let log = std::fs::File::create(d.logs().join("viewer.log"))?;
+                    use std::os::unix::process::CommandExt;
+                    let child = Command::new(&coh).arg("--vnc").arg(&sock).args(["--mode", "desktop", "--window"])
+                        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).process_group(0).spawn()?;
+                    log::info!("gui start '{name}': wsm-coherence desktop window (pid {})", child.id());
+                    child.id()
+                } else {
+                    let viewer = ["vncviewer", "xtigervncviewer"].into_iter().find_map(wsm_core::hostinfo::which)
+                        .context("no window display and no VNC viewer: install `qemu-ui-gtk` (window, full refresh rate) or `tigervnc`")?;
+                    let mut c = Command::new(&viewer);
+                    // Local socket: raw pixels beat any encoder's CPU cost; full colour, no resizing games.
+                    c.arg(&sock).args(["-PreferredEncoding=raw", "-AutoSelect=0", "-FullColor=1", "-RemoteResize=0", "-Shared=1"]);
+                    if o.fullscreen && !hypr::available() { c.arg("-FullScreen=1"); }
+                    log::warn!("gui start '{name}': using {} over VNC", viewer.display());
+                    spawn_detached(&mut c)?
+                };
                 std::fs::write(viewer_pid(&d), p.to_string())?;
                 p
             }
@@ -85,7 +96,8 @@ pub fn start(name: &str, o: Opts) -> Result<i32> {
         if hypr::available() && let Some(w) = hypr::wait_window(p, Duration::from_secs(10)) {
             hypr::show(&w, &ws, o.fullscreen);
         }
-        "vnc (~33 Hz; install qemu-ui-gtk for the full refresh rate)"
+        let patched = wsm_core::hostinfo::qemu_vnc_refresh_patched(&provider::Runtime::new(paths::runtime_dir(&paths::home()?)).qemu());
+        if patched { "viewer" } else { "viewer, ~33 Hz (stock QEMU; /usr/share/wsm/qemu-wsm/build.sh lifts the cap)" }
     };
     // A visible desktop is in use even without SSH traffic: hold a lease so idle-suspend leaves it.
     if !shown_marker(&d).exists() {
@@ -155,6 +167,15 @@ pub fn apps(name: &str, clipboard: bool) -> Result<i32> {
     println!("macOS apps as Hyprland windows in {:.1}s (`wsm gui stop` ends it; log: {})",
         t0.elapsed().as_secs_f64(), d.logs().join("coherence.log").display());
     Ok(0)
+}
+
+/// Stop this instance's desktop helpers (VNC viewer, `wsm gui apps`'s wsm-coherence): the session
+/// agent runs its own.
+pub(crate) fn stop_helpers(d: &InstanceDirs) {
+    for f in [viewer_pid(d), coherence_pid(d)] {
+        if let Some(p) = read_pid(&f) { log::info!("stopping {} (pid {p})", f.file_name().unwrap_or_default().to_string_lossy()); stop_helper(p); }
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 fn linux_pids(d: &InstanceDirs) -> Vec<PathBuf> {
@@ -235,7 +256,7 @@ fn stop_helper(pid: u32) {
     let _ = Command::new("kill").arg(pid.to_string()).stderr(Stdio::null()).status();
 }
 
-fn start_clip_sync(name: &str, d: &InstanceDirs) {
+pub(crate) fn start_clip_sync(name: &str, d: &InstanceDirs) {
     if read_pid(&clip_pid(d)).is_some() { return; }
     if wsm_core::hostinfo::which("wl-paste").is_none() || wsm_core::hostinfo::which("wl-copy").is_none() {
         log::warn!("clipboard sync off: install wl-clipboard"); 

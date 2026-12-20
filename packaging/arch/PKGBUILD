@@ -18,6 +18,7 @@ optdepends=(
   'wl-clipboard: two-way clipboard with macOS (wsm gui / wsm clip)'
   'hyprland: desktop on its own workspace, shown and hidden by wsm gui'
   'tigervnc: viewer when QEMU has no GTK UI or for headless sessions'
+  'librsvg: SVG app icons for the Linux apps in the macOS Dock (wsm mode)'
 )
 install=wsm.install
 backup=('etc/modprobe.d/wsm-kvm.conf')
@@ -52,6 +53,7 @@ package() {
   install -Dm755 "$srcdir/target/release/wsm-coherence" "$pkgdir/usr/bin/wsm-coherence"
   install -Dm644 packaging/linux/wsmd.service   "$pkgdir/usr/lib/systemd/user/wsmd.service"
   install -Dm644 packaging/linux/wsm-kvm.conf   "$pkgdir/etc/modprobe.d/wsm-kvm.conf"
+  install -Dm644 packaging/linux/wsm-macos.desktop "$pkgdir/usr/share/wayland-sessions/wsm-macos.desktop"
   # Optional: patched QEMU that lifts the ~33 fps VNC cap for per-app windows (see HYPRLAND.md).
   install -Dm755 packaging/arch/qemu-wsm/build.sh "$pkgdir/usr/share/wsm/qemu-wsm/build.sh"
   install -Dm644 packaging/arch/qemu-wsm/vnc-refresh-interval.patch "$pkgdir/usr/share/wsm/qemu-wsm/vnc-refresh-interval.patch"
@@ -64,5 +66,6 @@ package() {
   "$w" completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/wsm.fish"
   install -Dm644 docs/LINUX.md "$pkgdir/usr/share/doc/wsm/LINUX.md"
   install -Dm644 docs/HYPRLAND.md "$pkgdir/usr/share/doc/wsm/HYPRLAND.md"
+  install -Dm644 docs/SESSION.md  "$pkgdir/usr/share/doc/wsm/SESSION.md"
   install -Dm644 README.md     "$pkgdir/usr/share/doc/wsm/README.md"
 }

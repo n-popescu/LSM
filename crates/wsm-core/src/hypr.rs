@@ -149,6 +149,59 @@ pub fn show(w: &Window, workspace: &str, fullscreen: bool) -> bool {
     batch(&cmds)
 }
 
+/// A client window as `hyprctl clients -j` reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Client {
+    pub address: String,
+    pub class: String,
+    pub title: String,
+    pub workspace: String,
+    pub floating: bool,
+    pub pid: i64,
+}
+
+pub fn clients() -> Vec<Client> {
+    let Some(v) = json(&["clients", "-j"]) else { return Vec::new() };
+    v.as_array().map(|a| a.iter().filter(|c| c["mapped"].as_bool() != Some(false)).map(|c| Client {
+        address: c["address"].as_str().unwrap_or_default().to_string(),
+        class: c["class"].as_str().unwrap_or_default().to_string(),
+        title: c["title"].as_str().unwrap_or_default().to_string(),
+        workspace: c["workspace"]["name"].as_str().unwrap_or_default().to_string(),
+        floating: c["floating"].as_bool().unwrap_or(false),
+        pid: c["pid"].as_i64().unwrap_or(0),
+    }).collect()).unwrap_or_default()
+}
+
+/// Name of the focused workspace (`name:` prefix not included, as Hyprland reports it).
+pub fn active_workspace() -> Option<String> {
+    json(&["activeworkspace", "-j"])?["name"].as_str().map(str::to_string)
+}
+
+/// Address of the focused window.
+pub fn active_window() -> Option<String> {
+    json(&["activewindow", "-j"])?["address"].as_str().map(str::to_string).filter(|a| !a.is_empty())
+}
+
+/// `hyprctl keyword ...` lines in one call (binds, submaps).
+pub fn keywords(lines: &[String]) -> bool {
+    let ok = hyprctl(&["--batch", &lines.iter().map(|l| format!("keyword {l}")).collect::<Vec<_>>().join(" ; ")]).is_some();
+    if !ok { log::warn!("hyprctl keyword failed: {}", lines.join(" ; ")); }
+    ok
+}
+
+/// The event socket (`openwindow>>...` lines) of the session.
+pub fn socket2() -> Option<std::path::PathBuf> {
+    let sig = instance()?.signature;
+    let rt = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    rt.map(|r| r.join("hypr").join(&sig).join(".socket2.sock")).filter(|p| p.exists())
+        .or_else(|| Some(std::path::PathBuf::from(format!("/tmp/hypr/{sig}/.socket2.sock"))).filter(|p| p.exists()))
+}
+
+/// One event line: (`openwindow`, `ADDR,WS,CLASS,TITLE`). Addresses come without `0x`.
+pub fn parse_event(line: &str) -> Option<(&str, &str)> {
+    line.split_once(">>")
+}
+
 /// Physical size and refresh rate of the focused monitor.
 pub fn focused_monitor() -> Option<(u32, u32, f64)> {
     let mons = json(&["monitors", "-j"])?;
@@ -167,6 +220,12 @@ pub fn guest_resolution(w: u32, h: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events() {
+        assert_eq!(parse_event("openwindow>>55d1a,2,firefox,Mozilla Firefox"), Some(("openwindow", "55d1a,2,firefox,Mozilla Firefox")));
+        assert_eq!(parse_event("garbage"), None);
+    }
 
     #[test]
     #[cfg(target_os = "linux")] // liveness is checked through /proc

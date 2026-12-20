@@ -1,0 +1,604 @@
+//! `wsm session` and `wsm mode`: one Hyprland session, two ways to use it, switched with a key.
+//!
+//! * **Linux mode**: your Hyprland as it is (bar, binds, tiling), with each macOS window as its own
+//!   Hyprland window (wsm-coherence "apps").
+//! * **macOS mode**: the macOS desktop (menu bar, Dock, Finder) fills the screen on the compositor's
+//!   bottom layer (wsm-coherence "desktop"), the bar is hidden, your Super binds are switched off (a
+//!   submap) so Super is Command for macOS, and Linux windows float on top of the desktop, drawn by
+//!   Hyprland on the host GPU at full speed (games included). Every Linux app has a stand-in in the
+//!   guest's Dock/Launchpad (see `linuxapps`), which launches and raises it.
+//!
+//! The agent (`wsm session agent`, one per Hyprland session) owns all of this: the coherence process,
+//! the mode, the app bridge, Hyprland's event stream, and a lease that keeps the VM from idle-suspending.
+//! `wsm mode` talks to it over `$XDG_RUNTIME_DIR/wsm-session-<signature>.sock` (and starts it if
+//! needed). `wsm session start` is a display-manager session: Hyprland that starts in macOS mode and
+//! suspends the VM when you log out.
+use crate::linuxapps::{self, App};
+use anyhow::{Context, Result, bail};
+use serde_json::json;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+use wsm_core::config;
+use wsm_core::hypr;
+use wsm_core::paths::{self, InstanceDirs};
+use wsm_core::provider;
+use wsm_core::ssh::Target;
+
+/// The workspace macOS mode uses: empty of tiled windows, so the desktop shows.
+const MAC_WS: &str = "macOS";
+const SUBMAP: &str = "wsm-macos";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Linux, MacOs }
+
+impl Mode {
+    fn parse(s: &str) -> Option<Mode> {
+        match s { "linux" => Some(Mode::Linux), "macos" | "mac" => Some(Mode::MacOs), _ => None }
+    }
+    fn name(self) -> &'static str { match self { Mode::Linux => "linux", Mode::MacOs => "macos" } }
+}
+
+/// The instance a session uses: `-n` when given, else `[session] instance`.
+pub fn instance(cli_name: &str) -> String {
+    if cli_name != "default" { cli_name.to_string() } else { config::load().session.instance }
+}
+
+fn control_path() -> Result<PathBuf> {
+    let sig = hypr::instance().context("not inside a Hyprland session")?.signature;
+    let rt = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    Ok(rt.join(format!("wsm-session-{sig}.sock")))
+}
+
+/// Send one command to the running agent.
+fn ask(cmd: &str) -> Result<String> {
+    let s = UnixStream::connect(control_path()?)?;
+    s.set_read_timeout(Some(Duration::from_secs(180)))?;
+    writeln!(&s, "{cmd}")?;
+    let mut line = String::new();
+    BufReader::new(&s).read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+/// `wsm mode [macos|linux|toggle|status]`.
+pub fn mode(name: &str, what: &str) -> Result<i32> {
+    anyhow::ensure!(hypr::available(), "needs a Hyprland session (hyprctl and HYPRLAND_INSTANCE_SIGNATURE)");
+    if ask("status").is_err() {
+        if what == "status" { println!("no session agent (wsm mode macos|linux starts one)"); return Ok(0); }
+        let start = match what { "toggle" => "macos", m => m };
+        spawn_agent(name, start)?;
+        let t = Instant::now();
+        while ask("status").is_err() {
+            anyhow::ensure!(t.elapsed() < Duration::from_secs(20), "the session agent did not start (wsm logs wsm)");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("{}", ask("status")?);
+        return Ok(0);
+    }
+    let r = ask(&if what == "status" { "status".to_string() } else { format!("mode {what}") })?;
+    if let Some(e) = r.strip_prefix("error: ") { bail!("{e}"); }
+    println!("{r}");
+    Ok(0)
+}
+
+fn spawn_agent(name: &str, mode: &str) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let home = paths::home()?;
+    std::fs::create_dir_all(home.join("logs"))?;
+    let err = std::fs::OpenOptions::new().create(true).append(true).open(home.join("logs").join("session.stderr.log"))?;
+    let child = Command::new(std::env::current_exe()?).args(["-n", name, "session", "agent", "--mode", mode])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(err).process_group(0).spawn()?;
+    log::info!("session: started the agent (pid {}) in {mode} mode", child.id());
+    Ok(())
+}
+
+/// `wsm session launcher`: the macOS app launcher (bound to the launcher key in macOS mode).
+pub fn launcher() -> Result<i32> {
+    let r = ask("launcher").context("no session agent (wsm mode macos)")?;
+    if let Some(e) = r.strip_prefix("error: ") { bail!("{e}"); }
+    Ok(0)
+}
+
+/// `wsm session exit`: leave Hyprland. A VM whose screen is a GTK window would die with the
+/// compositor, so it is suspended first.
+pub fn exit(name: &str) -> Result<i32> {
+    let d = InstanceDirs::new(&paths::home()?, name);
+    if let Some(pid) = provider::running_pid(&d) && crate::desktop::qemu_has_gtk(pid) {
+        eprintln!("wsm: suspending '{name}' first (its screen is a GTK window, which would die with Hyprland)");
+        let _ = crate::rpc("suspend", name, json!({}));
+    }
+    let _ = ask("quit");
+    hypr::batch(&["exit".to_string()]);
+    Ok(0)
+}
+
+// ------------------------------------------------------------------------------------------ agent
+
+struct WinInfo {
+    app: String,
+    workspace: String,
+    /// Where macOS mode took it from (workspace, was floating), to give it back in Linux mode.
+    home: Option<(String, bool)>,
+    /// Opened while in macOS mode on its workspace.
+    born_on_mac: bool,
+    opened: Instant,
+}
+
+enum Job {
+    Init,
+    Open(App),
+    Launcher,
+}
+
+struct Agent {
+    name: String,
+    cfg: config::Session,
+    exe: PathBuf,
+    target: (String, u16, PathBuf),
+    mode: Mutex<Mode>,
+    prev_ws: Mutex<Option<String>>,
+    coherence: Mutex<Option<(Child, ChildStdin)>>,
+    quitting: Mutex<bool>,
+    catalog: Mutex<Vec<App>>,
+    adhoc: Mutex<HashMap<String, App>>,
+    windows: Mutex<HashMap<String, WinInfo>>,
+    launched: Mutex<HashMap<String, Instant>>,
+    host_opened: Mutex<HashMap<String, Instant>>,
+    jobs: Mutex<Option<mpsc::Sender<Job>>>,
+}
+
+fn sh(cmd: &str) {
+    if cmd.trim().is_empty() { return; }
+    match Command::new("sh").args(["-c", cmd]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
+        Ok(s) if !s.success() => log::debug!("session: `{cmd}` exited {:?}", s.code()),
+        Err(e) => log::warn!("session: `{cmd}`: {e}"),
+        _ => {}
+    }
+}
+
+impl Agent {
+    fn t(&self) -> Target<'_> { Target { user: &self.target.0, port: self.target.1, key: &self.target.2 } }
+
+    fn job(&self, j: Job) {
+        if let Some(tx) = self.jobs.lock().unwrap().as_ref() { let _ = tx.send(j); }
+    }
+
+    fn coherence_cmd(&self, c: &str) {
+        let mut g = self.coherence.lock().unwrap();
+        if let Some((_, stdin)) = g.as_mut() && writeln!(stdin, "{c}").is_err() {
+            log::warn!("session: wsm-coherence is not listening ({c})");
+        }
+    }
+
+    fn spawn_coherence(&self, mode: Mode) -> Result<()> {
+        let d = InstanceDirs::new(&paths::home()?, &self.name);
+        let exe = self.exe.with_file_name("wsm-coherence");
+        anyhow::ensure!(exe.exists(), "{} not found next to wsm", exe.display());
+        let log = std::fs::File::create(d.logs().join("coherence.log"))?;
+        let mut child = Command::new(exe).arg("--vnc").arg(d.vnc_sock())
+            .args(["--ssh-port", &self.target.1.to_string(), "--user", &self.target.0]).arg("--key").arg(&self.target.2)
+            .args(["--mode", if mode == Mode::MacOs { "desktop" } else { "apps" }, "--control"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(log).spawn()?;
+        let stdin = child.stdin.take().context("coherence stdin")?;
+        log::info!("session: wsm-coherence started (pid {})", child.id());
+        std::fs::write(d.root.join("coherence.pid"), child.id().to_string())?;
+        *self.coherence.lock().unwrap() = Some((child, stdin));
+        Ok(())
+    }
+
+    /// Restart wsm-coherence if it dies (VM resumed with a new display socket, a crash).
+    fn supervise(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::Builder::new().name("coherence-watch".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if *me.quitting.lock().unwrap() { return; }
+            let exited = {
+                let mut g = me.coherence.lock().unwrap();
+                match g.as_mut().map(|(c, _)| c.try_wait()) {
+                    Some(Ok(Some(st))) => { log::warn!("session: wsm-coherence exited ({st}); restarting it"); *g = None; true }
+                    None => true,
+                    _ => false,
+                }
+            };
+            if exited {
+                if provider::running_pid(&InstanceDirs::new(&paths::home().unwrap_or_default(), &me.name)).is_none() {
+                    // The VM is down (suspended, stopped): bring it back, the session wants it.
+                    if let Err(e) = crate::ensure_running(&me.name, false) { log::warn!("session: restarting the VM: {e:#}"); continue; }
+                }
+                let m = *me.mode.lock().unwrap();
+                if let Err(e) = me.spawn_coherence(m) { log::warn!("session: {e:#}"); std::thread::sleep(Duration::from_secs(5)); }
+            }
+        }).ok();
+    }
+
+    fn set_mode(&self, want: Mode) -> String {
+        let cur = *self.mode.lock().unwrap();
+        if cur == want { return format!("already in {} mode", want.name()); }
+        let t = Instant::now();
+        match want {
+            Mode::MacOs => {
+                if let Some(ws) = hypr::active_workspace().filter(|w| w != MAC_WS) { *self.prev_ws.lock().unwrap() = Some(ws); }
+                self.coherence_cmd("desktop");
+                sh(&self.cfg.hide_bar);
+                let mut cmds = vec![format!("workspace name:{MAC_WS}"), format!("submap {SUBMAP}")];
+                // Windows already there float, so the desktop is not covered.
+                for c in hypr::clients().iter().filter(|c| c.workspace == MAC_WS && !c.floating && !is_ours(&c.class)) {
+                    cmds.push(format!("setfloating address:{}", c.address));
+                }
+                hypr::batch(&cmds);
+            }
+            Mode::Linux => {
+                self.coherence_cmd("apps");
+                sh(&self.cfg.show_bar);
+                let back = self.prev_ws.lock().unwrap().clone().unwrap_or_else(|| "1".into());
+                let back_ws = if back.parse::<i64>().is_ok() { back.clone() } else { format!("name:{back}") };
+                let mut cmds = vec!["submap reset".to_string()];
+                // Give windows back: where they came from, tiled again if they were.
+                let clients: HashMap<String, hypr::Client> = hypr::clients().into_iter().map(|c| (c.address.clone(), c)).collect();
+                for (addr, w) in self.windows.lock().unwrap().iter_mut() {
+                    let Some(c) = clients.get(addr) else { continue };
+                    if c.workspace != MAC_WS { continue; }
+                    let (ws, floating) = match w.home.take() {
+                        Some((ws, f)) => (if ws.parse::<i64>().is_ok() { ws } else { format!("name:{ws}") }, f),
+                        None if w.born_on_mac => (back_ws.clone(), false),
+                        None => continue,
+                    };
+                    w.born_on_mac = false;
+                    cmds.push(format!("movetoworkspacesilent {ws},address:{addr}"));
+                    if !floating && c.floating { cmds.push(format!("settiled address:{addr}")); }
+                }
+                cmds.push(format!("workspace {back_ws}"));
+                hypr::batch(&cmds);
+            }
+        }
+        *self.mode.lock().unwrap() = want;
+        log::info!("session: {} mode in {} ms", want.name(), t.elapsed().as_millis());
+        format!("{} mode", want.name())
+    }
+
+    fn app_for(&self, class: &str, title: &str) -> App {
+        if let Some(a) = linuxapps::match_class(&self.catalog.lock().unwrap(), class) { return a.clone(); }
+        let a = linuxapps::adhoc(class, title);
+        self.adhoc.lock().unwrap().entry(a.id.clone()).or_insert_with(|| a.clone()).clone()
+    }
+
+    fn on_open(&self, addr: String, ws: &str, class: &str, title: &str) {
+        if is_ours(class) { return; }
+        let app = self.app_for(class, title);
+        let mac = *self.mode.lock().unwrap() == Mode::MacOs && ws == MAC_WS;
+        log::debug!("session: window {addr} {class} ({}) on {ws}", app.id);
+        if mac { hypr::batch(&[format!("setfloating address:{addr}"), format!("centerwindow address:{addr}")]); }
+        let first = !self.windows.lock().unwrap().values().any(|w| w.app == app.id);
+        self.windows.lock().unwrap().insert(addr, WinInfo { app: app.id.clone(), workspace: ws.into(), home: None, born_on_mac: mac, opened: Instant::now() });
+        if first && self.cfg.dock_apps { self.job(Job::Open(app)); }
+    }
+
+    /// The app's most recently opened window.
+    fn window_of(&self, id: &str) -> Option<String> {
+        self.windows.lock().unwrap().iter().filter(|(_, w)| w.app == id).max_by_key(|(_, w)| w.opened).map(|(a, _)| a.clone())
+    }
+
+    fn raise(&self, addr: &str) {
+        let mut cmds = Vec::new();
+        if *self.mode.lock().unwrap() == Mode::MacOs {
+            let c = hypr::clients().into_iter().find(|c| c.address == addr);
+            if let Some(c) = &c && c.workspace != MAC_WS {
+                if let Some(w) = self.windows.lock().unwrap().get_mut(addr) && w.home.is_none() {
+                    w.home = Some((c.workspace.clone(), c.floating));
+                    w.workspace = MAC_WS.into();
+                }
+                cmds.push(format!("movetoworkspacesilent name:{MAC_WS},address:{addr}"));
+                if !c.floating { cmds.push(format!("setfloating address:{addr}")); cmds.push(format!("centerwindow address:{addr}")); }
+            }
+        }
+        cmds.push(format!("focuswindow address:{addr}"));
+        cmds.push(format!("alterzorder top,address:{addr}"));
+        hypr::batch(&cmds);
+    }
+
+    fn status(&self) -> String {
+        let m = *self.mode.lock().unwrap();
+        let n = self.windows.lock().unwrap().len();
+        format!("{} mode, instance '{}', {n} Linux windows tracked", m.name(), self.name)
+    }
+
+    fn handle(&self, line: &str) -> String {
+        let mut it = line.split_whitespace();
+        match (it.next(), it.next()) {
+            (Some("status"), _) => self.status(),
+            (Some("mode"), Some(m)) => {
+                let cur = *self.mode.lock().unwrap();
+                let want = if m == "toggle" { if cur == Mode::MacOs { Mode::Linux } else { Mode::MacOs } } else {
+                    match Mode::parse(m) { Some(w) => w, None => return format!("error: unknown mode {m} (macos, linux, toggle)") }
+                };
+                self.set_mode(want)
+            }
+            (Some("launcher"), _) => {
+                if *self.mode.lock().unwrap() != Mode::MacOs { return "error: the macOS launcher is for macOS mode".into(); }
+                self.coherence_cmd("focus");
+                self.job(Job::Launcher);
+                "ok".into()
+            }
+            (Some("quit"), _) => { *self.quitting.lock().unwrap() = true; "bye".into() }
+            _ => format!("error: unknown command {line:?}"),
+        }
+    }
+
+    /// Guest-side work, one at a time (each is an SSH command or a few).
+    fn worker(self: Arc<Self>, rx: mpsc::Receiver<Job>, port: u16, token: String) {
+        for j in rx {
+            let t = self.t();
+            match j {
+                Job::Init => {
+                    if let Err(e) = crate::ensure_running(&self.name, true) { log::warn!("session: SSH did not come up: {e:#}"); continue; }
+                    let script = format!("mkdir -p ~/.wsm && umask 077 && printf '%s %s\\n' {port} {} > ~/.wsm/bridge", linuxapps::sq(&token));
+                    if let Err(e) = wsm_core::ssh::exec(&t, &[script]) { log::warn!("session: writing ~/.wsm/bridge: {e:#}"); }
+                    if !self.cfg.dock_apps { continue; }
+                    let apps = self.catalog.lock().unwrap().clone();
+                    if let Err(e) = linuxapps::sync(&t, &apps) { log::warn!("session: syncing Linux apps into macOS: {e:#}"); }
+                    let _ = wsm_core::ssh::exec(&t, &[linuxapps::dock_folder_script()]);
+                    // Apps that already have windows get their stand-in running.
+                    let running: Vec<String> = { let w = self.windows.lock().unwrap(); let mut v: Vec<String> = w.values().map(|w| w.app.clone()).collect(); v.dedup(); v };
+                    for id in running {
+                        let app = self.catalog.lock().unwrap().iter().find(|a| a.id == id).cloned().or_else(|| self.adhoc.lock().unwrap().get(&id).cloned());
+                        if let Some(a) = app { self.open_stand_in(&t, &a); }
+                    }
+                }
+                Job::Open(a) => self.open_stand_in(&t, &a),
+                Job::Launcher => {
+                    let cmd = format!("{} || {}", linuxapps::gui_open("-a Apps"), linuxapps::gui_open("-a Launchpad"));
+                    match wsm_core::ssh::exec(&t, &[cmd]) {
+                        Ok(o) if !o.status.success() => log::warn!("session: launcher: {}", String::from_utf8_lossy(&o.stderr).trim()),
+                        Err(e) => log::warn!("session: launcher: {e:#}"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_stand_in(&self, t: &Target, a: &App) {
+        let path = format!("\"$HOME/Applications/Linux/\"{}.app", linuxapps::sq(&linuxapps::bundle_name(&a.name)));
+        let have = wsm_core::ssh::exec(t, &[format!("test -d {path}")]).is_ok_and(|o| o.status.success());
+        if !have && let Err(e) = linuxapps::ensure_one(t, a) { log::warn!("session: stand-in for {}: {e:#}", a.name); return; }
+        self.host_opened.lock().unwrap().insert(a.id.clone(), Instant::now());
+        if let Err(e) = wsm_core::ssh::exec(t, &[linuxapps::gui_open(&format!("-g -a {path}"))]) { log::debug!("session: opening the stand-in of {}: {e:#}", a.name); }
+    }
+}
+
+fn is_ours(class: &str) -> bool { class.starts_with("wsm.macos.") || class == "qemu" || class == "wsm-coherence" }
+
+fn recent(m: &Mutex<HashMap<String, Instant>>, id: &str, within: Duration) -> bool {
+    m.lock().unwrap().get(id).is_some_and(|t| t.elapsed() < within)
+}
+
+impl linuxapps::Host for Agent {
+    fn launch(&self, id: &str) -> String {
+        // The stand-in started because we opened it for a window that already exists.
+        if recent(&self.host_opened, id, Duration::from_secs(8)) { return "ok".into(); }
+        if let Some(addr) = self.window_of(id) { self.raise(&addr); return "focused".into(); }
+        let exec = self.catalog.lock().unwrap().iter().find(|a| a.id == id).and_then(|a| a.exec.clone());
+        match exec {
+            Some(cmd) => {
+                log::info!("session: launching {id} from macOS: {cmd}");
+                self.launched.lock().unwrap().insert(id.to_string(), Instant::now());
+                hypr::batch(&[format!("exec {cmd}")]);
+                "launched".into()
+            }
+            None => "unknown".into(),
+        }
+    }
+    fn focus(&self, id: &str) -> String {
+        match self.window_of(id) { Some(a) => { self.raise(&a); "ok".into() } None => "none".into() }
+    }
+    fn alive(&self, id: &str) -> String {
+        let yes = self.window_of(id).is_some() || recent(&self.launched, id, Duration::from_secs(30)) || recent(&self.host_opened, id, Duration::from_secs(10));
+        if yes { "yes".into() } else { "no".into() }
+    }
+    fn close(&self, id: &str) -> String {
+        let addrs: Vec<String> = self.windows.lock().unwrap().iter().filter(|(_, w)| w.app == id).map(|(a, _)| a.clone()).collect();
+        log::info!("session: closing {} window(s) of {id} (quit from macOS)", addrs.len());
+        hypr::batch(&addrs.iter().map(|a| format!("closewindow address:{a}")).collect::<Vec<_>>());
+        "ok".into()
+    }
+}
+
+/// Bridge port and token, kept per instance so the guest's `~/.wsm/bridge` stays valid.
+fn bridge_identity(d: &InstanceDirs) -> (u16, String) {
+    let p = d.root.join("bridge.json");
+    if let Ok(v) = std::fs::read_to_string(&p).map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or_default())
+        && let (Some(port), Some(tok)) = (v["port"].as_u64(), v["token"].as_str()) {
+        return (port as u16, tok.to_string());
+    }
+    (0, provider::random_hex(16))
+}
+
+/// `wsm session agent`: runs until the Hyprland session ends.
+pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
+    anyhow::ensure!(hypr::available(), "needs a Hyprland session");
+    let cfg = config::load().session;
+    let ctl = control_path()?;
+    if UnixStream::connect(&ctl).is_ok() { bail!("a session agent is already running for this Hyprland session"); }
+    let _ = std::fs::remove_file(&ctl);
+    let listener = UnixListener::bind(&ctl).with_context(|| format!("binding {}", ctl.display()))?;
+    wsm_core::ssh::restrict_to_owner(&ctl);
+    let start_mode = start.and_then(Mode::parse).or_else(|| Mode::parse(&cfg.start_mode)).unwrap_or(Mode::Linux);
+    log::info!("session agent for '{name}' (pid {}), starting in {} mode", std::process::id(), start_mode.name());
+
+    crate::ensure_running(name, false)?;
+    let home = paths::home()?;
+    let d = InstanceDirs::new(&home, name);
+    let pid = provider::running_pid(&d).context("QEMU is not running")?;
+    if crate::desktop::qemu_has_gtk(pid) {
+        log::warn!("session: '{name}' shows its screen as a GTK window, which dies with Hyprland: use `wsm session exit` to log out, or set display = \"viewer\" in {} (then `wsm stop && wsm start`)",
+            config::path().map(|p| p.display().to_string()).unwrap_or_default());
+        if let Some(w) = hypr::window_of(pid) { hypr::hide(&w); }
+    }
+    // One wsm-coherence per instance: this agent's replaces `wsm gui apps`'s.
+    crate::desktop::stop_helpers(&d);
+    let _ = crate::rpc("lease", name, json!({"delta": 1}));
+    let (m, key) = crate::target_for(name)?;
+    let agent = Arc::new(Agent {
+        name: name.to_string(), cfg: cfg.clone(), exe: std::env::current_exe()?,
+        target: (m.user.clone(), m.ssh_port, key),
+        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), coherence: Mutex::new(None), quitting: Mutex::new(false),
+        catalog: Mutex::new(if cfg.dock_apps { linuxapps::catalog() } else { Vec::new() }),
+        adhoc: Mutex::default(), windows: Mutex::default(), launched: Mutex::default(), host_opened: Mutex::default(), jobs: Mutex::new(None),
+    });
+    agent.spawn_coherence(Mode::Linux)?;
+    agent.supervise();
+
+    // Binds: the toggle everywhere; in macOS mode only the submap's (launcher, toggle, moving Linux
+    // windows with Super+Ctrl+drag), so every other Super shortcut is Command for macOS.
+    let exe = agent.exe.display().to_string();
+    let (toggle, launch) = (cfg.toggle_key.trim().to_string(), cfg.launcher_key.trim().to_string());
+    hypr::keywords(&[
+        format!("bind {toggle}, exec, {exe} mode toggle"),
+        format!("submap {SUBMAP}"),
+        format!("bind {toggle}, exec, {exe} mode toggle"),
+        format!("bind {launch}, exec, {exe} session launcher"),
+        "bindm SUPER CTRL, mouse:272, movewindow".into(),
+        "bindm SUPER CTRL, mouse:273, resizewindow".into(),
+        "submap reset".into(),
+    ]);
+
+    // Windows that exist already.
+    for c in hypr::clients() {
+        if !is_ours(&c.class) {
+            let app = agent.app_for(&c.class, &c.title);
+            agent.windows.lock().unwrap().insert(c.address.clone(), WinInfo { app: app.id, workspace: c.workspace, home: None, born_on_mac: false, opened: Instant::now() });
+        }
+    }
+
+    let (port0, token) = bridge_identity(&d);
+    let port = linuxapps::serve(port0, token.clone(), agent.clone() as Arc<dyn linuxapps::Host>)?;
+    std::fs::write(d.root.join("bridge.json"), json!({"port": port, "token": token}).to_string())?;
+    wsm_core::ssh::restrict_to_owner(&d.root.join("bridge.json"));
+    log::info!("session: app bridge on 127.0.0.1:{port} (guest: 10.0.2.2:{port})");
+    let (tx, rx) = mpsc::channel();
+    *agent.jobs.lock().unwrap() = Some(tx);
+    { let a = agent.clone(); let tok = token.clone(); std::thread::Builder::new().name("guest-jobs".into()).spawn(move || a.worker(rx, port, tok))?; }
+    agent.job(Job::Init);
+    crate::desktop::start_clip_sync(name, &d);
+
+    if start_mode == Mode::MacOs { agent.set_mode(Mode::MacOs); }
+
+    // Control socket.
+    { let a = agent.clone(); std::thread::Builder::new().name("control".into()).spawn(move || {
+        for s in listener.incoming().flatten() {
+            let mut line = String::new();
+            if BufReader::new(&s).read_line(&mut line).is_err() { continue; }
+            let reply = a.handle(line.trim());
+            log::debug!("session: {:?} -> {reply}", line.trim());
+            let _ = writeln!(&s, "{reply}");
+            if *a.quitting.lock().unwrap() { break; }
+        }
+    })?; }
+
+    // Hyprland's event stream: windows coming and going. It ends with the session.
+    let ev = hypr::socket2().context("Hyprland's event socket not found")?;
+    let s = UnixStream::connect(&ev).with_context(|| format!("connecting to {}", ev.display()))?;
+    s.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    loop {
+        if *agent.quitting.lock().unwrap() { break; }
+        line.clear();
+        match r.read_line(&mut line) {
+            Ok(0) => { log::info!("session: Hyprland closed its event socket (session ending)"); break; }
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(e) => { log::warn!("session: event socket: {e}"); break; }
+        }
+        let Some((ev, data)) = hypr::parse_event(line.trim_end()) else { continue };
+        match ev {
+            "openwindow" => {
+                let mut p = data.splitn(4, ',');
+                if let (Some(a), Some(ws), Some(class), title) = (p.next(), p.next(), p.next(), p.next().unwrap_or("")) {
+                    agent.on_open(format!("0x{a}"), ws, class, title);
+                }
+            }
+            "closewindow" => { agent.windows.lock().unwrap().remove(&format!("0x{data}")); }
+            "movewindowv2" => {
+                let mut p = data.splitn(3, ',');
+                if let (Some(a), Some(_), Some(ws)) = (p.next(), p.next(), p.next())
+                    && let Some(w) = agent.windows.lock().unwrap().get_mut(&format!("0x{a}")) { w.workspace = ws.to_string(); }
+            }
+            _ => {}
+        }
+    }
+    *agent.quitting.lock().unwrap() = true;
+    let _ = std::fs::remove_file(&ctl);
+    if let Some((mut c, stdin)) = agent.coherence.lock().unwrap().take() { drop(stdin); let _ = c.wait(); }
+    let _ = std::fs::remove_file(d.root.join("coherence.pid"));
+    let _ = crate::rpc("lease", name, json!({"delta": -1}));
+    log::info!("session agent for '{name}' stopped");
+    Ok(0)
+}
+
+// ------------------------------------------------------------------------- display-manager session
+
+/// `wsm session start`: what the "macOS (wsm)" login session runs. Starts Hyprland (your config),
+/// the agent in macOS mode inside it, and on logout does `[session] on_exit` to the VM.
+pub fn start(name: &str) -> Result<i32> {
+    let cfg = config::load().session;
+    let hypr_bin = ["start-hyprland", "Hyprland"].into_iter().find_map(wsm_core::hostinfo::which).context("Hyprland is not installed")?;
+    let rt = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set (start this from a login manager)")?);
+    let t0 = std::time::SystemTime::now();
+    log::info!("session start: {} for '{name}', then the agent in macOS mode; on exit: {}", hypr_bin.display(), cfg.on_exit);
+    let mut child = Command::new(&hypr_bin).env("XDG_CURRENT_DESKTOP", "Hyprland").env("XDG_SESSION_DESKTOP", "Hyprland").env("WSM_SESSION", "1").spawn()?;
+    // Wait for this Hyprland's instance directory, then start the agent inside it.
+    let mut agent: Option<Child> = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while agent.is_none() && Instant::now() < deadline {
+        if child.try_wait()?.is_some() { break; }
+        std::thread::sleep(Duration::from_millis(250));
+        let newest = std::fs::read_dir(rt.join("hypr")).into_iter().flatten().flatten()
+            .filter(|e| e.path().join("hyprland.lock").exists() && e.path().join(".socket2.sock").exists())
+            .filter(|e| e.metadata().and_then(|m| m.modified()).is_ok_and(|m| m >= t0))
+            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+        if let Some(e) = newest {
+            let sig = e.file_name().to_string_lossy().into_owned();
+            let lock = std::fs::read_to_string(e.path().join("hyprland.lock")).unwrap_or_default();
+            let wl = lock.lines().nth(1).unwrap_or("wayland-1").trim().to_string();
+            log::info!("session start: Hyprland {sig} is up ({wl})");
+            agent = Command::new(std::env::current_exe()?).args(["-n", name, "session", "agent", "--mode", "macos"])
+                .env("HYPRLAND_INSTANCE_SIGNATURE", &sig).env("WAYLAND_DISPLAY", &wl).stdin(Stdio::null()).spawn().ok();
+        }
+    }
+    if agent.is_none() { log::warn!("session start: could not start the agent (Hyprland not found within 30 s)"); }
+    let st = child.wait()?;
+    log::info!("session start: Hyprland exited ({st})");
+    if let Some(mut a) = agent {
+        let t = Instant::now();
+        while a.try_wait()?.is_none() && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(100)); }
+        let _ = a.kill();
+    }
+    match cfg.on_exit.as_str() {
+        "keep" => log::info!("session start: leaving '{name}' running (on_exit = keep)"),
+        "shutdown" => { let _ = crate::rpc("shutdown", name, json!({})); }
+        _ => match crate::rpc("suspend", name, json!({})) {
+            Ok(_) => log::info!("session start: '{name}' suspended"),
+            Err(e) => log::warn!("session start: suspending '{name}': {e:#}"),
+        },
+    }
+    Ok(st.code().unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes() {
+        assert_eq!(Mode::parse("macos"), Some(Mode::MacOs));
+        assert_eq!(Mode::parse("mac"), Some(Mode::MacOs));
+        assert_eq!(Mode::parse("linux"), Some(Mode::Linux));
+        assert_eq!(Mode::parse("windows"), None);
+        assert!(is_ours("wsm.macos.safari") && is_ours("qemu") && !is_ours("firefox"));
+    }
+}

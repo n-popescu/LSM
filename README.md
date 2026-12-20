@@ -162,6 +162,8 @@ macOS-supported AMD GPU is passed through (`wsm create --passthrough`). Setup, d
 | `wsm gui start\|stop\|logout\|status` | desktop window of a GPU instance |
 | `wsm create [--gpu] [--ram MiB] [--vcpus N]` / `wsm delete` | instances (overlays on a read-only base) |
 | `wsm base build\|build-lite\|import\|export\|list` | make or move a base image (`lite-data BASE --extras PACK` rebuilds only a lite base's tools-pack template) |
+| `wsm mode [macos\|linux\|toggle]` | Linux/Hyprland: switch between Linux mode (macOS apps as windows) and macOS mode (the macOS desktop, Linux apps on it and in its Dock); Super+Ctrl+M. See [docs/SESSION.md](docs/SESSION.md) |
+| `wsm background [always\|on-demand\|off]` | keep the VM running in the background, or not |
 | `wsm snapshot [save\|list\|restore\|delete] [NAME]` | disk snapshots of a stopped or suspended instance (disk, data disk and UEFI variables); roll back after a bad update |
 | `wsm doctor [--fix] [--json]` | host, service and running-VM checks with a numbered list of fixes; `--fix` sets the per-user GPU preference for QEMU (Windows) |
 | `wsm report [-o FILE]` | diagnostics bundle for a bug report: doctor output and logs (no keys, no disks, Mac serials redacted) |

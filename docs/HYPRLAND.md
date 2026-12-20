@@ -6,6 +6,9 @@ running in the background. `wsm stop` suspends the whole VM to disk (resume take
 
 You need a **full base** (`wsm base build --iso ...`). The lite base has no desktop.
 
+> To switch one session between your Linux desktop and the macOS desktop (Linux apps in the macOS
+> Dock, games on top at native speed), see [SESSION.md](SESSION.md): `wsm mode`, Super+Ctrl+M.
+
 ## Setup
 
 ```sh

@@ -159,6 +159,7 @@ fn run(home: std::path::PathBuf) -> Result<()> {
     wsm_core::ssh::restrict_to_owner(&info_path(&home));
     let mgr = Arc::new(Manager::new(home));
     mgr.log_startup();
+    mgr.background_start();
     {
         let m = mgr.clone();
         std::thread::Builder::new().name("idle-sweep".into()).spawn(move || loop {

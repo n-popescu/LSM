@@ -632,19 +632,24 @@ impl Manager {
 
     /// Suspend instances idle for `idle_minutes` with no leases. Called by the daemon's timer.
     pub fn idle_sweep(&self) {
+        // `background` in config.toml: always = never idle-suspend; off = suspend a minute after the
+        // last shell, command or desktop lets go; on-demand = the instance's own idle_minutes.
+        let background = wsm_core::config::load().background;
+        if background == "always" { return; }
         for n in self.list() {
             let Ok((m, d)) = self.load(&n) else { continue };
-            if m.idle_minutes == 0 || m.unsuspendable() || provider::running_pid(&d).is_none() { continue; }
+            if (m.idle_minutes == 0 && background != "off") || m.unsuspendable() || provider::running_pid(&d).is_none() { continue; }
+            let limit = if background == "off" { Duration::from_secs(60) } else { Duration::from_secs(m.idle_minutes as u64 * 60) };
             let idle = {
                 let a = self.activity.lock().unwrap();
                 match a.get(&n) {
-                    Some((0, t)) => t.elapsed() >= Duration::from_secs(m.idle_minutes as u64 * 60),
+                    Some((0, t)) => t.elapsed() >= limit,
                     Some(_) => false,
                     None => { drop(a); self.touch(&n); false }
                 }
             };
             if idle {
-                info!("'{n}' idle for {} min with no shells or commands attached: suspending", m.idle_minutes);
+                info!("'{n}' idle for {} with no shells, commands or desktop attached: suspending (background = {background})", wsm_core::logging::human(limit));
                 let _ = self.suspend(&n, &mut |_| {});
             }
         }
@@ -669,6 +674,20 @@ impl Manager {
 
 impl Manager {
     /// What this daemon runs with, once at startup: the first thing to read in a bug report.
+    /// `background = "always"`: resume (or boot) the session instance when the service starts, so
+    /// switching to macOS is instant. In the background: the service answers requests meanwhile.
+    pub fn background_start(self: &Arc<Self>) {
+        let c = wsm_core::config::load();
+        if c.background != "always" { return; }
+        let name = c.session.instance;
+        if !self.list().contains(&name) { warn!("background = always, but instance '{name}' does not exist ([session] instance)"); return; }
+        let me = self.clone();
+        std::thread::Builder::new().name("background".into()).spawn(move || {
+            info!("background = always: starting '{name}'");
+            if let Err(e) = me.start(&name, "none", false, &mut |_| {}) { warn!("background start of '{name}': {e:#}"); }
+        }).ok();
+    }
+
     pub fn log_startup(&self) {
         let q = self.rt.qemu();
         info!("wsmd {} on {} {}; QEMU {} ({}), accel {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH,

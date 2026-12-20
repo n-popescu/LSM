@@ -272,6 +272,25 @@ fn host_checks(r: &mut Report, home: &Path, rt: &Runtime, fix: bool) {
     let coh = std::env::current_exe().map(|e| e.with_file_name("wsm-coherence")).ok();
     r.check(coh.as_ref().is_some_and(|c| c.exists()), Status::Warn, "wsm-coherence", "present (gui apps, linux-window)",
         "not found next to wsm: `wsm gui apps` and `wsm linux-window` won't work", "reinstall the wsm package");
+    // Display backend: a GTK window dies with the compositor, taking the VM with it.
+    let cfg = wsm_core::config::load();
+    match wsm_core::provider::desktop_display(rt) {
+        wsm_core::provider::Display::Gtk => r.warn("display", format!("GTK window (display = {:?}): logging out of Hyprland kills running VMs", cfg.display),
+            format!("set display = \"viewer\" in {} (better with the patched QEMU), or log out with `wsm session exit`",
+                wsm_core::config::path().map(|p| p.display().to_string()).unwrap_or_else(|| "config.toml".into()))),
+        wsm_core::provider::Display::Vnc => r.ok("display", format!("viewer over the VNC socket (display = {:?}): VMs survive logging out", cfg.display)),
+    }
+    if hypr.is_some() {
+        let ws = wsm_core::hypr::instance().map(|i| std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_default().join(format!("wsm-session-{}.sock", i.signature)));
+        let agent = ws.as_ref().is_some_and(|p| std::os::unix::net::UnixStream::connect(p).is_ok());
+        if agent { r.ok("session agent", format!("running (toggle: {})", cfg.session.toggle_key)); }
+        else { r.info("session agent", format!("not running: `wsm mode macos` (or `exec-once = wsm session agent` in hyprland.conf); toggle key {}", cfg.session.toggle_key)); }
+    }
+    let sessions = ["/usr/share/wayland-sessions/wsm-macos.desktop", "/usr/local/share/wayland-sessions/wsm-macos.desktop"];
+    if sessions.iter().any(|p| Path::new(p).exists()) { r.ok("login session", "\"macOS (wsm)\" is offered by the login manager"); }
+    if let Some(p) = wsm_core::config::path() && let Ok(t) = std::fs::read_to_string(&p) && let Err(e) = wsm_core::config::parse(&t) {
+        r.fail("config.toml", format!("{}: {e}", p.display()), "fix the file (every setting falls back to its default meanwhile)");
+    }
 
     r.section("Graphics");
     gpu_checks(r);

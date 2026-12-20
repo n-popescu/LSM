@@ -23,6 +23,19 @@
 - A patched QEMU build (`packaging/arch/qemu-wsm`) lifts the ~33 fps VNC cap for per-app windows
   (measured 33 -> 142-167 fps).
 
+### Two-mode desktop session (Linux/Hyprland)
+- `wsm mode`: switch one Hyprland session between Linux mode (macOS windows as Hyprland windows) and
+  macOS mode (the macOS desktop on the bottom layer, the bar hidden, Super passed to macOS as Command,
+  Linux windows floating on top at native speed); Super+Ctrl+M toggles.
+- Linux applications in macOS: stand-in apps in `~/Applications/Linux` and a Dock folder; they launch,
+  raise and close the Linux apps through a loopback bridge, and show running Linux apps in the Dock.
+- "macOS (wsm)" login session (`wsm session start`), `wsm session exit`, launcher key for macOS's Apps.
+- `~/.config/wsm/config.toml`: display backend, background mode, session settings.
+- `display = auto` uses the viewer (VM independent of the compositor) with the patched QEMU;
+  `wsm gui start` shows the viewer through wsm-coherence instead of TigerVNC.
+- `wsm background always|on-demand|off`.
+- `wsm doctor`: display backend (GTK windows die with the compositor), session agent, config errors.
+
 ### Instances
 - `wsm snapshot save|list|restore|delete`: qcow2 snapshots of a stopped or suspended instance's
   disks and UEFI variables.

@@ -100,15 +100,20 @@ pub enum Display {
     Vnc,
 }
 
-/// GTK when this process can reach a desktop session (Wayland or X) and QEMU has the GTK UI
-/// (Arch: `qemu-ui-gtk`, part of `qemu-desktop`/`qemu-full`); else VNC. `WSM_DISPLAY=gtk|vnc` overrides.
+/// `WSM_DISPLAY` or `display` in config.toml: `gtk`, `viewer` (VNC socket + wsm-coherence/viewer),
+/// or `auto`: the socket display when QEMU is the patched build, else GTK when this process can
+/// reach a desktop session (Wayland or X) and QEMU has the GTK UI (Arch: `qemu-ui-gtk`), else VNC.
 /// The QEMU probe runs once per process (wsmd is long-lived and spawns many VMs).
 pub fn desktop_display(rt: &Runtime) -> Display {
-    match std::env::var("WSM_DISPLAY").as_deref() {
-        Ok("vnc") => return Display::Vnc,
-        Ok("gtk") => return Display::Gtk,
+    let configured = std::env::var("WSM_DISPLAY").ok().unwrap_or_else(|| crate::config::load().display);
+    match configured.as_str() {
+        "vnc" | "viewer" => return Display::Vnc,
+        "gtk" => return Display::Gtk,
         _ => {}
     }
+    // auto: with the patched QEMU the socket display keeps up with the monitor, and a VM whose screen
+    // is not a GTK window survives the compositor exiting (logout, `wsm session`), so prefer it.
+    if crate::hostinfo::qemu_vnc_refresh_patched(&rt.qemu()) { return Display::Vnc; }
     // Checked every start: wsmd may come up (systemd, at login) before the compositor does.
     let session = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
         || crate::hypr::session_env().iter().any(|(k, _)| k == "WAYLAND_DISPLAY");

@@ -2,6 +2,9 @@
 //!
 //!   wsm-coherence --vnc SOCK --ssh-port N --user U --key KEY
 //!   wsm-coherence --vnc SOCK --fake '1:0,0,800,600;2:100,100,640,480'   # test without macOS
+//!   wsm-coherence --vnc SOCK --mode desktop [--control]                  # the whole screen as the desktop
+//!   wsm-coherence --vnc SOCK --mode desktop --window                     # ... as one window (wsm gui start)
+//!   (--control: read `apps`, `desktop`, `focus` lines on stdin; `wsm session agent` drives it)
 //!   wsm-coherence --export 0xADDR --title T [--fps 30] [--quality 80]    # Linux window -> macOS
 //!   wsm-coherence --export-test                                          # synthetic frames
 #[cfg(target_os = "linux")]
@@ -35,6 +38,7 @@ fn run() -> anyhow::Result<()> {
     let mut a = args.into_iter();
     let (mut vnc, mut port, mut user, mut key, mut fake, mut dump, mut stats, mut exit_after) =
         (None, None, None, None, None, None, false, None);
+    let (mut mode, mut control, mut window) = (app::Mode::Apps, false, false);
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or_else(|| anyhow::anyhow!("{k} needs a value"));
         match k.as_str() {
@@ -45,6 +49,9 @@ fn run() -> anyhow::Result<()> {
             "--fake" => fake = Some(v()?),
             "--dump" => dump = Some(std::path::PathBuf::from(v()?)),
             "--stats" => stats = true,
+            "--mode" => { let m = v()?; mode = app::Mode::parse(&m).ok_or_else(|| anyhow::anyhow!("--mode apps|desktop, not {m}"))?; }
+            "--control" => control = true,
+            "--window" => window = true,
             "--exit-after" => exit_after = Some(std::time::Duration::from_secs_f64(v()?.parse()?)),
             _ => anyhow::bail!("unknown argument {k}"),
         }
@@ -57,10 +64,11 @@ fn run() -> anyhow::Result<()> {
         }
         _ => None,
     };
-    anyhow::ensure!(ssh.is_some() || fake.is_some(), "give --ssh-port/--user/--key (or --fake for tests)");
-    log::info!("per-app windows: display {}, geometry from {}", vnc.display(),
+    anyhow::ensure!(ssh.is_some() || fake.is_some() || (mode == app::Mode::Desktop && !control),
+        "give --ssh-port/--user/--key (or --fake for tests)");
+    log::info!("{:?} mode{}: display {}, geometry from {}", mode, if control { " (switchable)" } else { "" }, vnc.display(),
         ssh.as_ref().map(|s| format!("SSH port {}", s.port)).unwrap_or_else(|| "--fake".into()));
-    app::run(app::Opts { vnc, ssh, fake, dump, stats, exit_after })
+    app::run(app::Opts { vnc, ssh, fake, dump, stats, exit_after, mode, window, control })
 }
 
 /// Prints `PORT TOKEN` once serving, then captures until the window goes away.

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=macOS (wsm)
+Comment=Hyprland starting in macOS mode: the macOS desktop with your Linux apps in its Dock
+Exec=wsm session start
+Type=Application
+DesktopNames=Hyprland

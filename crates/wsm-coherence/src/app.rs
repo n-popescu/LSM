@@ -1,5 +1,8 @@
 //! The Wayland client: one xdg_toplevel per macOS window (see `geom::layout`), filled from the guest
-//! framebuffer.
+//! framebuffer ("apps" mode), or the whole macOS screen as one surface on the compositor's bottom
+//! layer (wlr-layer-shell), under every normal window ("desktop" mode: macOS is the desktop and Linux
+//! windows sit on top of it). The agent switches modes live by writing `apps`, `desktop` or `focus`
+//! lines to stdin.
 //!
 //! Per update and window: only the damaged part is copied (framebuffer -> shadow, skipping pixels
 //! another guest window covers, so a background window keeps its last real content), then into a
@@ -17,6 +20,25 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, backend::ObjectId, delegate_noop, Proxy};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+
+/// The desktop-mode surface's key (guest window ids are 32-bit).
+const DESKTOP_KEY: u64 = u64::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Apps, Desktop }
+
+impl Mode {
+    pub fn parse(s: &str) -> Option<Mode> {
+        match s { "apps" => Some(Mode::Apps), "desktop" => Some(Mode::Desktop), _ => None }
+    }
+}
+
+enum Role {
+    Top { xdg: xdg_surface::XdgSurface, top: xdg_toplevel::XdgToplevel },
+    Layer(zwlr_layer_surface_v1::ZwlrLayerSurfaceV1),
+}
 
 struct Shm {
     ptr: *mut u8,
@@ -39,8 +61,11 @@ impl Drop for Shm {
 
 struct Win {
     surface: wl_surface::WlSurface,
-    xdg: xdg_surface::XdgSurface,
-    top: xdg_toplevel::XdgToplevel,
+    role: Role,
+    /// Scales the buffer to the surface size the compositor gave a desktop surface.
+    viewport: Option<wp_viewport::WpViewport>,
+    /// Surface size in compositor units (the buffer size unless a viewport scales it).
+    size: (i32, i32),
     host: HostWin,
     shm: Option<Shm>,
     shadow: Vec<u8>,
@@ -53,8 +78,11 @@ struct Win {
 impl Drop for Win {
     fn drop(&mut self) {
         self.shm = None;
-        self.top.destroy();
-        self.xdg.destroy();
+        if let Some(v) = &self.viewport { v.destroy(); }
+        match &self.role {
+            Role::Top { xdg, top } => { top.destroy(); xdg.destroy(); }
+            Role::Layer(l) => l.destroy(),
+        }
         self.surface.destroy();
     }
 }
@@ -63,6 +91,12 @@ pub struct State {
     compositor: wl_compositor::WlCompositor,
     shm: wl_shm::WlShm,
     wm: xdg_wm_base::XdgWmBase,
+    layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    mode: Mode,
+    as_window: bool,
+    /// The desktop surface asked for the keyboard (`focus`); hand it back once it has it.
+    exclusive: bool,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     wins: HashMap<u64, Win>,
@@ -73,12 +107,18 @@ pub struct State {
     geom: Arc<Mutex<Option<Vec<GWin>>>>,
     guest: Vec<GWin>,
     ptr_win: Option<u64>,
-    ptr_xy: (i32, i32),
+    ptr_xy: (f64, f64),
     buttons: u8,
     pressed: Vec<u32>,
     commits: u64,
     /// Longest `render` (framebuffer -> shm copies) since the last stats line.
     worst_render: Duration,
+}
+
+/// Guest pixels per surface unit for a window shown at `size`.
+fn scale(rect: Rect, size: (i32, i32)) -> (f64, f64) {
+    if size.0 <= 0 || size.1 <= 0 { return (1.0, 1.0); }
+    (rect.w as f64 / size.0 as f64, rect.h as f64 / size.1 as f64)
 }
 
 fn app_id(app: &str) -> String {
@@ -102,7 +142,13 @@ impl State {
     /// Reconcile host windows with the guest's current layout.
     fn apply_layout(&mut self, qh: &QueueHandle<Self>) {
         let (sw, sh) = { let f = self.fb.lock().unwrap(); (f.w, f.h) };
-        let layout = geom::layout(&self.guest, Rect::new(0, 0, sw, sh));
+        let layout = match self.mode {
+            Mode::Apps => geom::layout(&self.guest, Rect::new(0, 0, sw, sh)),
+            Mode::Desktop if sw > 0 && sh > 0 => vec![HostWin {
+                key: DESKTOP_KEY, pid: 0, app: "desktop".into(), title: "macOS".into(), rect: Rect::new(0, 0, sw, sh), occluders: vec![],
+            }],
+            Mode::Desktop => Vec::new(),
+        };
         let keep: Vec<u64> = layout.iter().map(|h| h.key).collect();
         let gone: Vec<u64> = self.wins.keys().filter(|k| !keep.contains(k)).copied().collect();
         for k in gone {
@@ -119,12 +165,14 @@ impl State {
                     let resized = win.host.rect.w != w || win.host.rect.h != hh;
                     if resized {
                         log::debug!("window resized: {} -> {w}x{hh}", h.title);
-                        win.top.set_min_size(w, hh);
-                        win.top.set_max_size(w, hh);
+                        match &win.role {
+                            Role::Top { top, .. } if h.key != DESKTOP_KEY => { top.set_min_size(w, hh); top.set_max_size(w, hh); win.size = (w, hh); }
+                            _ => {}
+                        }
                         win.shm = None;
                         win.shadow = vec![0; (w * hh * 4) as usize];
                     }
-                    if win.host.title != h.title { win.top.set_title(h.title.clone()); }
+                    if win.host.title != h.title && let Role::Top { top, .. } = &win.role { top.set_title(h.title.clone()); }
                     if resized || win.host.rect != h.rect || win.host.occluders != h.occluders {
                         win.dirty = Rect::new(0, 0, w, hh);
                     }
@@ -133,17 +181,39 @@ impl State {
                 None => {
                     log::debug!("window opened: {} ({}) {w}x{hh} at {},{}", h.title, h.app, h.rect.x, h.rect.y);
                     let surface = self.compositor.create_surface(qh, ());
-                    let xdg = self.wm.get_xdg_surface(&surface, qh, h.key);
-                    let top = xdg.get_toplevel(qh, h.key);
-                    top.set_title(h.title.clone());
-                    top.set_app_id(app_id(&h.app));
-                    // min == max: Hyprland floats the window at the guest window's exact size.
-                    top.set_min_size(w, hh);
-                    top.set_max_size(w, hh);
+                    let desktop = h.key == DESKTOP_KEY;
+                    let role = match (&self.layer_shell, desktop) {
+                        (Some(ls), true) if !self.as_window => {
+                            // Bottom, not background: above wallpaper daemons, below every window.
+                            let l = ls.get_layer_surface(&surface, None, zwlr_layer_shell_v1::Layer::Bottom, "wsm-macos".into(), qh, h.key);
+                            l.set_anchor(zwlr_layer_surface_v1::Anchor::all());
+                            l.set_exclusive_zone(-1);
+                            l.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
+                            l.set_size(0, 0);
+                            Role::Layer(l)
+                        }
+                        _ => {
+                            let xdg = self.wm.get_xdg_surface(&surface, qh, h.key);
+                            let top = xdg.get_toplevel(qh, h.key);
+                            top.set_title(h.title.clone());
+                            top.set_app_id(app_id(&h.app));
+                            if desktop {
+                                // A window by request, or no layer shell (not a wlroots-style compositor).
+                                if !self.as_window { log::warn!("the compositor has no wlr-layer-shell: showing the macOS desktop as a fullscreen window"); }
+                                if self.as_window { top.set_min_size(w, hh); top.set_max_size(w, hh); } else { top.set_fullscreen(None); }
+                            } else {
+                                // min == max: Hyprland floats the window at the guest window's exact size.
+                                top.set_min_size(w, hh);
+                                top.set_max_size(w, hh);
+                            }
+                            Role::Top { xdg, top }
+                        }
+                    };
+                    let viewport = if desktop { self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ())) } else { None };
                     surface.commit();
                     self.by_surface.insert(surface.id(), h.key);
                     self.wins.insert(h.key, Win {
-                        surface, xdg, top, shadow: vec![0; (w * hh * 4) as usize], shm: None,
+                        surface, role, viewport, size: (w, hh), shadow: vec![0; (w * hh * 4) as usize], shm: None,
                         configured: false, frame_pending: false, dirty: Rect::new(0, 0, w, hh), host: h,
                     });
                 }
@@ -219,7 +289,29 @@ impl State {
 
     fn pointer_to_guest(&self) -> Option<(i32, i32)> {
         let w = self.wins.get(&self.ptr_win?)?;
-        Some((w.host.rect.x + self.ptr_xy.0, w.host.rect.y + self.ptr_xy.1))
+        let (sx, sy) = scale(w.host.rect, w.size);
+        Some((w.host.rect.x + (self.ptr_xy.0 * sx) as i32, w.host.rect.y + (self.ptr_xy.1 * sy) as i32))
+    }
+
+    /// Switch between per-app windows and the desktop surface: every host surface is replaced.
+    fn set_mode(&mut self, mode: Mode, qh: &QueueHandle<Self>) {
+        if mode == self.mode { return; }
+        log::info!("mode: {:?} -> {mode:?}", self.mode);
+        self.wins.clear();
+        self.by_surface.clear();
+        self.ptr_win = None;
+        for q in std::mem::take(&mut self.pressed) { self.rfb.key(false, q); }
+        self.mode = mode;
+        self.apply_layout(qh);
+    }
+
+    /// Give the desktop surface the keyboard now (the launcher key opened something in macOS).
+    fn focus_desktop(&mut self) {
+        if let Some(w) = self.wins.get(&DESKTOP_KEY) && let Role::Layer(l) = &w.role {
+            l.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+            w.surface.commit();
+            self.exclusive = true;
+        }
     }
 
     fn send_pointer(&self) {
@@ -262,7 +354,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, u64> for State {
             // Closing the host window closes the macOS window: bring its app forward, then Cmd+W.
             log::info!("host window closed by the user: sending Cmd+W to macOS");
             let Some(w) = s.wins.get(key) else { return };
-            if w.host.key == geom::MENUBAR_KEY { return; }
+            if w.host.key == geom::MENUBAR_KEY || w.host.key == DESKTOP_KEY { return; }
             if let Some(ssh) = &s.ssh { ssh.activate(w.host.pid); }
             s.rfb.key(true, keys::LEFT_META);
             s.rfb.key(true, keys::KEY_W);
@@ -271,6 +363,39 @@ impl Dispatch<xdg_toplevel::XdgToplevel, u64> for State {
         }
     }
 }
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, u64> for State {
+    fn event(s: &mut Self, l: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, e: zwlr_layer_surface_v1::Event, key: &u64, _: &Connection, qh: &QueueHandle<Self>) {
+        match e {
+            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+                l.ack_configure(serial);
+                if let Some(w) = s.wins.get_mut(key) {
+                    let size = if width > 0 && height > 0 { (width as i32, height as i32) } else { (w.host.rect.w, w.host.rect.h) };
+                    if size != w.size || !w.configured {
+                        log::info!("desktop surface: {}x{} on screen for a {}x{} macOS display{}", size.0, size.1, w.host.rect.w, w.host.rect.h,
+                            if w.viewport.is_none() && size != (w.host.rect.w, w.host.rect.h) { " (no wp_viewporter: not scaled)" } else { "" });
+                    }
+                    w.size = size;
+                    if let Some(v) = &w.viewport { v.set_destination(size.0, size.1); }
+                    w.configured = true;
+                    w.dirty = Rect::new(0, 0, w.host.rect.w, w.host.rect.h);
+                }
+                s.render(qh);
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                // The output went away: drop it; the next layout pass makes a new one.
+                log::info!("desktop surface closed by the compositor");
+                if let Some(w) = s.wins.remove(key) { s.by_surface.remove(&w.surface.id()); }
+                s.apply_layout(qh);
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(State: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(State: ignore wp_viewporter::WpViewporter);
+delegate_noop!(State: ignore wp_viewport::WpViewport);
 
 impl Dispatch<wl_buffer::WlBuffer, (u64, usize)> for State {
     fn event(s: &mut Self, _: &wl_buffer::WlBuffer, e: wl_buffer::Event, d: &(u64, usize), _: &Connection, qh: &QueueHandle<Self>) {
@@ -305,13 +430,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         match e {
             E::Enter { serial, surface, surface_x, surface_y } => {
                 s.ptr_win = s.by_surface.get(&surface.id()).copied();
-                s.ptr_xy = (surface_x as i32, surface_y as i32);
+                s.ptr_xy = (surface_x, surface_y);
                 // macOS draws its own cursor into the framebuffer: hide the host's.
                 p.set_cursor(serial, None, 0, 0);
                 s.send_pointer();
             }
             E::Leave { .. } => s.ptr_win = None,
-            E::Motion { surface_x, surface_y, .. } => { s.ptr_xy = (surface_x as i32, surface_y as i32); s.send_pointer(); }
+            E::Motion { surface_x, surface_y, .. } => { s.ptr_xy = (surface_x, surface_y); s.send_pointer(); }
             E::Button { button, state, .. } => {
                 let bit = match button { 0x110 => 1, 0x112 => 2, 0x111 => 4, _ => return };
                 let down = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
@@ -357,6 +482,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             }
             // Focus left every macOS window: release what we pressed, or a modifier sticks in the guest.
             E::Leave { .. } => for q in std::mem::take(&mut s.pressed) { s.rfb.key(false, q); },
+            // The desktop got the keyboard it asked for: let clicks elsewhere take it away again.
+            E::Enter { .. } if s.exclusive => {
+                s.exclusive = false;
+                if let Some(w) = s.wins.get(&DESKTOP_KEY) && let Role::Layer(l) = &w.role {
+                    l.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
+                    w.surface.commit();
+                }
+            }
             _ => {}
         }
     }
@@ -371,6 +504,11 @@ pub struct Opts {
     pub dump: Option<std::path::PathBuf>,
     pub stats: bool,
     pub exit_after: Option<Duration>,
+    pub mode: Mode,
+    /// Desktop mode as an ordinary (fullscreen) window instead of the bottom layer (`wsm gui start`).
+    pub window: bool,
+    /// Read `apps` / `desktop` / `focus` commands from stdin.
+    pub control: bool,
 }
 
 pub fn run(o: Opts) -> Result<()> {
@@ -388,14 +526,33 @@ pub fn run(o: Opts) -> Result<()> {
         let t = wake_tx.clone();
         geom::watch(ssh.clone(), geom.clone(), move || waker(&t));
     }
+    let commands: Arc<Mutex<Vec<String>>> = Arc::default();
+    if o.control {
+        let (c, t) = (commands.clone(), wake_tx.clone());
+        std::thread::Builder::new().name("control".into()).spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                c.lock().unwrap().push(line.trim().to_string());
+                let _ = std::io::Write::write(&mut &*t, &[1]);
+            }
+            // The agent is gone: so is the reason to show anything.
+            log::info!("control channel closed; exiting");
+            log::logger().flush();
+            std::process::exit(0);
+        })?;
+    }
     let mut s = State {
         compositor: globals.bind(&qh, 4..=6, ())?,
         shm: globals.bind(&qh, 1..=1, ())?,
         wm: globals.bind(&qh, 1..=6, ())?,
+        layer_shell: globals.bind(&qh, 1..=4, ()).ok(),
+        viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+        mode: o.mode, as_window: o.window, exclusive: false,
         pointer: None, keyboard: None,
         wins: HashMap::new(), by_surface: HashMap::new(),
         fb: fb.clone(), rfb, ssh: o.ssh.clone(), geom, guest: Vec::new(),
-        ptr_win: None, ptr_xy: (0, 0), buttons: 0, pressed: Vec::new(), commits: 0, worst_render: Duration::ZERO,
+        ptr_win: None, ptr_xy: (0.0, 0.0), buttons: 0, pressed: Vec::new(), commits: 0, worst_render: Duration::ZERO,
     };
     let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=8, ()).ok();
     let (t0, mut tstat, mut last_updates, mut last_commits, mut dumped) = (Instant::now(), Instant::now(), 0u64, 0u64, false);
@@ -416,8 +573,20 @@ pub fn run(o: Opts) -> Result<()> {
         let mut b = [0u8; 256];
         while std::io::Read::read(&mut &wake_rx, &mut b).is_ok_and(|n| n > 0) {}
         queue.dispatch_pending(&mut s)?;
+        let cmds: Vec<String> = std::mem::take(&mut *commands.lock().unwrap());
+        for c in cmds {
+            match c.as_str() {
+                "focus" => s.focus_desktop(),
+                m => match Mode::parse(m) { Some(m) => s.set_mode(m, &qh), None => log::warn!("unknown control command {m:?}") },
+            }
+        }
         let update = s.geom.lock().unwrap().take();
         if let Some(g) = update { s.guest = g; s.apply_layout(&qh); }
+        // Desktop mode follows the framebuffer: created on the first frame, resized with the guest.
+        if s.mode == Mode::Desktop {
+            let (w, h) = { let f = fb.lock().unwrap(); (f.w, f.h) };
+            if s.wins.get(&DESKTOP_KEY).is_none_or(|d| (d.host.rect.w, d.host.rect.h) != (w, h)) && w > 0 { s.apply_layout(&qh); }
+        }
         s.take_damage();
         let tr = Instant::now();
         s.render(&qh);

@@ -5,7 +5,11 @@ mod daemon;
 mod desktop;
 mod doctor;
 mod jobs;
+#[cfg(unix)]
+mod linuxapps;
 mod logs;
+#[cfg(unix)]
+mod session;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -167,6 +171,23 @@ enum Cmd {
         passthrough: Vec<String>,
     },
     Delete,
+    /// Switch the Hyprland session between Linux mode (your desktop, macOS apps as windows) and
+    /// macOS mode (the macOS desktop, Linux apps as windows on it and in its Dock); default: toggle
+    Mode {
+        #[arg(default_value = "toggle", value_parser = ["toggle", "macos", "linux", "status"])]
+        mode: String,
+    },
+    /// The two-mode desktop session: agent (run by `wsm mode` or exec-once), start (login manager
+    /// entry), exit (log out safely), launcher (macOS app launcher)
+    #[command(subcommand)]
+    Session(SessionCmd),
+    /// Whether the VM runs in the background: always (resumed at login, never idle-suspended),
+    /// on-demand (starts when used, suspends when idle; the default) or off (suspends as soon as
+    /// nothing uses it). No argument: show the setting.
+    Background {
+        #[arg(value_parser = ["always", "on-demand", "off"])]
+        mode: Option<String>,
+    },
     /// Disk snapshots of a stopped or suspended instance: save, list, restore, delete
     /// (`wsm snapshot save before-update`, `wsm snapshot restore before-update`)
     Snapshot {
@@ -226,6 +247,22 @@ enum Cmd {
     Quit,
     /// Print a shell completion script (bash, zsh, fish, elvish, powershell)
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    /// Run the session agent in this Hyprland session (normally started by `wsm mode`, or
+    /// `exec-once = wsm session agent` in hyprland.conf)
+    Agent {
+        #[arg(long, value_parser = ["linux", "macos"])]
+        mode: Option<String>,
+    },
+    /// Start Hyprland in macOS mode and suspend the VM on logout (the "macOS (wsm)" login session)
+    Start,
+    /// Log out of Hyprland (suspends a VM whose screen is a GTK window first)
+    Exit,
+    /// Open the macOS app launcher (macOS mode)
+    Launcher,
 }
 
 #[derive(Subcommand)]
@@ -407,6 +444,21 @@ fn run() -> Result<i32> {
         }
         Cmd::Delete => { rpc("delete", name, json!({}))?; Ok(0) }
         Cmd::Snapshot { action, tag } => snapshot(name, &action, tag),
+        #[cfg(unix)]
+        Cmd::Mode { mode } => session::mode(&session::instance(name), &mode),
+        #[cfg(unix)]
+        Cmd::Session(c) => {
+            let name = session::instance(name);
+            match c {
+                SessionCmd::Agent { mode } => session::agent(&name, mode.as_deref()),
+                SessionCmd::Start => session::start(&name),
+                SessionCmd::Exit => session::exit(&name),
+                SessionCmd::Launcher => session::launcher(),
+            }
+        }
+        #[cfg(not(unix))]
+        Cmd::Mode { .. } | Cmd::Session(_) => bail!("the two-mode desktop session needs Linux with Hyprland"),
+        Cmd::Background { mode } => background(mode),
         Cmd::Doctor { fix, json } => doctor::run(fix, json),
         Cmd::Cp { src, dst, recursive } => {
             ensure_running(name, true)?;
@@ -792,5 +844,29 @@ fn snapshot(name: &str, action: &str, tag: Option<String>) -> Result<i32> {
         "restore" => println!("restored '{tag}'{}", if r["dropped_state"].as_bool() == Some(true) { "; the suspended state was discarded, next start is a cold boot" } else { "" }),
         _ => println!("deleted snapshot '{tag}'"),
     }
+    Ok(0)
+}
+
+fn background(mode: Option<String>) -> Result<i32> {
+    let Some(mode) = mode else {
+        let c = wsm_core::config::load();
+        println!("background = {} ({})", c.background, match c.background.as_str() {
+            "always" => "resumed when the service starts, never idle-suspended",
+            "off" => "suspended as soon as nothing uses it",
+            _ => "starts when used, suspends after the instance's idle time",
+        });
+        return Ok(0);
+    };
+    let p = wsm_core::config::set("background", &mode)?;
+    println!("background = {mode} (in {})", p.display());
+    #[cfg(target_os = "linux")]
+    if mode == "always" && wsm_core::hostinfo::which("systemctl").is_some() {
+        // The service has to start at login for "always" to mean anything.
+        let st = std::process::Command::new("systemctl").args(["--user", "enable", "wsmd"]).status();
+        if st.is_ok_and(|s| s.success()) { println!("enabled the wsmd user service (starts at login)"); }
+        else { println!("enable the service yourself so it starts at login: systemctl --user enable wsmd"); }
+    }
+    // A running daemon reads the setting on its next sweep; restart it to resume now.
+    if mode == "always" { println!("the VM is resumed the next time the service starts (or now: wsm start)"); }
     Ok(0)
 }

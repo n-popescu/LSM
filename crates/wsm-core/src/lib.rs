@@ -5,6 +5,7 @@ pub mod health;
 pub mod hostinfo;
 pub mod hypr;
 pub mod ipc;
+pub mod config;
 pub mod logging;
 pub mod manifest;
 pub mod opencore;
