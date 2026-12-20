@@ -32,8 +32,8 @@ use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool};
 use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{zwp_virtual_keyboard_manager_v1 as vkbd_mgr, zwp_virtual_keyboard_v1 as vkbd};
-use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1 as copy_frame, zwlr_screencopy_manager_v1 as copy_mgr};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{zwlr_virtual_pointer_manager_v1 as vptr_mgr, zwlr_virtual_pointer_v1 as vptr};
+use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1 as copy_frame, zwlr_screencopy_manager_v1 as copy_mgr};
 
 /// A new window's size until someone resizes it (sway would give it the whole lobby).
 const FIRST_SIZE: (u32, u32) = (1100, 750);
@@ -107,13 +107,13 @@ impl Ipc {
 
 pub struct Frame { pub w: u32, pub h: u32, pub px: Vec<u8> }
 
-struct WinInfo { title: String, app_id: String, output: String, w: u32, h: u32, frame: Option<Arc<Frame>>, seq: u64 }
+struct WinInfo { title: String, app_id: String, output: String, origin: i32, w: u32, h: u32, frame: Option<Arc<Frame>>, seq: u64 }
 
 enum Out { Msg(Msg), Frame(u32, Arc<Frame>) }
 
 struct Client { id: u64, tx: Sender<Out>, wants: HashSet<u32>, seen: HashMap<u32, u64> }
 
-enum Cmd { Add(u32, String, u32), Remove(u32), Capture(u32), Input(Msg), Size(u32, u32, u32), Layout(u32, u32) }
+enum Cmd { Add(u32, String), Remove(u32), Capture(u32), Input(Msg), Size(u32, u32, u32) }
 
 struct Hub {
     wins: Mutex<BTreeMap<u32, WinInfo>>,
@@ -122,6 +122,8 @@ struct Hub {
     wake: OwnedFd,
     ipc: Mutex<Ipc>,
     focused: Mutex<Option<u32>>,
+    /// sway's buttons held through `seat cursor press`, and scrolling not yet a whole notch.
+    pointer: Mutex<(HashSet<u32>, f32, f32)>,
     token: String,
 }
 
@@ -166,6 +168,19 @@ impl Hub {
             _ => { c.wants.insert(id); drop(clients); drop(wins); self.cmd(Cmd::Capture(id)); }
         }
     }
+    /// Pointer input through sway's own seat cursor (`seat seat0 cursor ...`): the virtual
+    /// pointer's absolute motion lands in the wrong place on sway's spread-out layout.
+    fn pointer(&self, m: &Msg) {
+        let cmds = {
+            let wins = self.wins.lock().unwrap();
+            let mut p = self.pointer.lock().unwrap();
+            pointer_cmds(m, |id| wins.get(&id).map(|w| (w.origin, w.w, w.h)), &mut p)
+        };
+        log::debug!("app host: {m:?} -> {cmds:?}");
+        if cmds.is_empty() { return; }
+        if let Err(e) = self.ipc.lock().unwrap().run(&cmds.join("; ")) { log::debug!("app host: {e:#}"); }
+    }
+
     fn focus(&self, id: u32) {
         let mut f = self.focused.lock().unwrap();
         if *f == Some(id) { return; }
@@ -188,8 +203,6 @@ impl Drop for Pool {
 #[derive(Default)]
 struct Win {
     output: String,
-    /// Where its output sits in sway's layout.
-    origin: u32,
     frame: Option<copy_frame::ZwlrScreencopyFrameV1>,
     buf: Option<wl_buffer::WlBuffer>,
     fmt: Option<(wl_shm::Format, u32, u32, u32)>,
@@ -204,17 +217,11 @@ struct St {
     hub: Arc<Hub>,
     shm: wl_shm::WlShm,
     copy: copy_mgr::ZwlrScreencopyManagerV1,
-    /// One pointer for all windows, in layout coordinates: sway does not keep a virtual pointer
-    /// mapped to the output it asked for.
-    ptr: vptr::ZwlrVirtualPointerV1,
-    /// sway's layout (all outputs, from 0,0), the extent of absolute motion.
-    layout: (u32, u32),
     kbd: vkbd::ZwpVirtualKeyboardV1,
     outputs: HashMap<u32, (wl_output::WlOutput, Option<String>)>,
     wins: HashMap<u32, Win>,
     t0: Instant,
     keys: HashSet<u32>,
-    buttons: HashSet<(u32, u32)>,
 }
 
 impl St {
@@ -236,46 +243,15 @@ impl St {
             w.frame = Some(self.copy.capture_output(0, &o, qh, id));
         }
     }
-    fn pointer(&self, id: u32) -> Option<vptr::ZwlrVirtualPointerV1> {
-        self.wins.contains_key(&id).then(|| self.ptr.clone())
-    }
     fn input(&mut self, m: Msg) {
         let t = self.ms();
         match m {
-            Msg::Pointer { id, x, y } => {
-                let Some(win) = self.wins.get(&id) else { return };
-                let ((w, h), (lw, lh)) = (win.size, self.layout);
-                if w == 0 || lw == 0 { return; }
-                let (x, y) = (x.clamp(0.0, (w - 1) as f32) as u32, y.clamp(0.0, (h - 1) as f32) as u32);
-                self.ptr.motion_absolute(t, win.origin + x, y, lw, lh);
-                let p = &self.ptr;
-                p.frame();
-            }
-            Msg::Button { id, button, pressed } => {
-                let Some(p) = self.pointer(id) else { return };
-                p.button(t, button, if pressed { wayland_client::protocol::wl_pointer::ButtonState::Pressed } else { wayland_client::protocol::wl_pointer::ButtonState::Released });
-                p.frame();
-                if pressed { self.buttons.insert((id, button)); } else { self.buttons.remove(&(id, button)); }
-            }
-            Msg::Scroll { id, dx, dy, discrete } => {
-                use wayland_client::protocol::wl_pointer::{Axis, AxisSource};
-                let Some(p) = self.pointer(id) else { return };
-                p.axis_source(if discrete { AxisSource::Wheel } else { AxisSource::Finger });
-                for (axis, v) in [(Axis::VerticalScroll, dy), (Axis::HorizontalScroll, dx)] {
-                    if v == 0.0 { continue; }
-                    if discrete { p.axis_discrete(t, axis, v as f64, (v / 15.0).round() as i32); } else { p.axis(t, axis, v as f64); }
-                }
-                p.frame();
-            }
             Msg::Key { code, pressed, .. } => {
                 self.kbd.key(t, code, pressed as u32);
                 if pressed { self.keys.insert(code); } else { self.keys.remove(&code); }
             }
             Msg::Release { .. } => {
                 for k in std::mem::take(&mut self.keys) { self.kbd.key(t, k, 0); }
-                for (id, b) in std::mem::take(&mut self.buttons) {
-                    if let Some(p) = self.pointer(id) { p.button(t, b, wayland_client::protocol::wl_pointer::ButtonState::Released); p.frame(); }
-                }
             }
             _ => {}
         }
@@ -355,9 +331,9 @@ delegate_noop!(St: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(St: ignore wl_buffer::WlBuffer);
 delegate_noop!(St: ignore wl_seat::WlSeat);
 delegate_noop!(St: ignore copy_mgr::ZwlrScreencopyManagerV1);
+delegate_noop!(St: ignore vkbd_mgr::ZwpVirtualKeyboardManagerV1);
 delegate_noop!(St: ignore vptr_mgr::ZwlrVirtualPointerManagerV1);
 delegate_noop!(St: ignore vptr::ZwlrVirtualPointerV1);
-delegate_noop!(St: ignore vkbd_mgr::ZwpVirtualKeyboardManagerV1);
 delegate_noop!(St: ignore vkbd::ZwpVirtualKeyboardV1);
 
 fn bytes_per_pixel(f: wl_shm::Format) -> Option<u32> {
@@ -384,6 +360,54 @@ fn to_bgrx(src: &[u8], fmt: wl_shm::Format, w: u32, h: u32, stride: u32) -> Vec<
         }
     }
     px
+}
+
+/// sway's button names for Linux input codes (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA).
+fn sway_button(code: u32) -> Option<&'static str> {
+    Some(match code { 0x110 => "button1", 0x111 => "button3", 0x112 => "button2", 0x113 => "button8", 0x114 => "button9", _ => return None })
+}
+
+/// One notch of a wheel, in the wire's scroll pixels.
+const NOTCH: f32 = 15.0;
+
+/// The sway commands for one pointer message. `win` gives a window's origin in sway's layout and
+/// its size; `held` is the buttons down and the scrolling left over (x, y) from earlier messages.
+fn pointer_cmds(m: &Msg, win: impl Fn(u32) -> Option<(i32, u32, u32)>, held: &mut (HashSet<u32>, f32, f32)) -> Vec<String> {
+    let mut out = Vec::new();
+    match *m {
+        Msg::Pointer { id, x, y } => {
+            let Some((ox, w, h)) = win(id) else { return out };
+            let (x, y) = (x.clamp(0.0, w.saturating_sub(1) as f32) as i32, y.clamp(0.0, h.saturating_sub(1) as f32) as i32);
+            out.push(format!("seat seat0 cursor set {} {y}", ox + x));
+        }
+        Msg::Button { id, button, pressed } => {
+            let Some(b) = sway_button(button).filter(|_| win(id).is_some()) else { return out };
+            if pressed { held.0.insert(button); } else if !held.0.remove(&button) { return out; }
+            out.push(format!("seat seat0 cursor {} {b}", if pressed { "press" } else { "release" }));
+        }
+        Msg::Scroll { id, dx, dy, .. } => {
+            if win(id).is_none() { return out; }
+            // Whole notches only (sway scrolls by buttons 4–7); the rest waits for the next.
+            held.1 += dx;
+            held.2 += dy;
+            for (acc, neg, pos) in [(&mut held.2, "button4", "button5"), (&mut held.1, "button6", "button7")] {
+                let n = (*acc / NOTCH).trunc();
+                *acc -= n * NOTCH;
+                for _ in 0..(n.abs() as usize).min(20) {
+                    let b = if n < 0.0 { neg } else { pos };
+                    out.push(format!("seat seat0 cursor press {b}"));
+                    out.push(format!("seat seat0 cursor release {b}"));
+                }
+            }
+        }
+        Msg::Release { .. } => {
+            for b in std::mem::take(&mut held.0) {
+                if let Some(b) = sway_button(b) { out.push(format!("seat seat0 cursor release {b}")); }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn new_pool(shm: &wl_shm::WlShm, len: usize, qh: &QueueHandle<St>) -> Result<Pool> {
@@ -436,6 +460,10 @@ fn wayland_loop(display: &str, hub: Arc<Hub>, cmds: Receiver<Cmd>, wake: OwnedFd
     let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=7, ())?;
     let kmgr: vkbd_mgr::ZwpVirtualKeyboardManagerV1 = globals.bind(&qh, 1..=1, ()).context("sway lacks virtual-keyboard")?;
     let kbd = kmgr.create_virtual_keyboard(&seat, &qh, ());
+    // A pointer device that never moves: without one the seat has no pointer and apps get none.
+    // The pointer itself is driven by sway's `seat cursor` commands (see `Hub::pointer`).
+    let pmgr: vptr_mgr::ZwlrVirtualPointerManagerV1 = globals.bind(&qh, 1..=2, ()).context("sway lacks wlr-virtual-pointer")?;
+    let _pointer_device = pmgr.create_virtual_pointer(Some(&seat), &qh, ());
     let text = keymap(&opts.layout, &opts.variant, &opts.options)?;
     let fd = rustix::fs::memfd_create("wsm-keymap", rustix::fs::MemfdFlags::CLOEXEC)?;
     rustix::io::write(&fd, text.as_bytes())?;
@@ -445,13 +473,8 @@ fn wayland_loop(display: &str, hub: Arc<Hub>, cmds: Receiver<Cmd>, wake: OwnedFd
         hub: hub.clone(),
         shm: globals.bind(&qh, 1..=1, ())?,
         copy: globals.bind(&qh, 3..=3, ()).context("sway lacks wlr-screencopy v3")?,
-        ptr: {
-            let m: vptr_mgr::ZwlrVirtualPointerManagerV1 = globals.bind(&qh, 1..=2, ()).context("sway lacks wlr-virtual-pointer")?;
-            m.create_virtual_pointer(Some(&seat), &qh, ())
-        },
-        layout: (0, 0),
         kbd,
-        outputs: HashMap::new(), wins: HashMap::new(), t0: Instant::now(), keys: HashSet::new(), buttons: HashSet::new(),
+        outputs: HashMap::new(), wins: HashMap::new(), t0: Instant::now(), keys: HashSet::new(),
     };
     for g in globals.contents().clone_list() {
         if g.interface == "wl_output" { st.outputs.insert(g.name, (globals.registry().bind(g.name, g.version.min(4), &qh, g.name), None)); }
@@ -473,8 +496,7 @@ fn wayland_loop(display: &str, hub: Arc<Hub>, cmds: Receiver<Cmd>, wake: OwnedFd
         while matches!(rustix::io::read(&wake, &mut b), Ok(n) if n > 0) {}
         while let Ok(c) = cmds.try_recv() {
             match c {
-                Cmd::Add(id, output, origin) => { st.wins.insert(id, Win { output, origin, ..Default::default() }); }
-                Cmd::Layout(w, h) => st.layout = (w, h),
+                Cmd::Add(id, output) => { st.wins.insert(id, Win { output, ..Default::default() }); }
                 Cmd::Remove(id) => {
                     if let Some(w) = st.wins.remove(&id) {
                         if let Some(f) = w.frame { f.destroy(); }
@@ -509,15 +531,15 @@ fn watch_windows(hub: Arc<Hub>, sock: PathBuf) -> Result<()> {
                 let floating = c["type"] == json!("floating_con");
                 let (rw, rh) = (c["rect"]["width"].as_u64().unwrap_or(0) as u32, c["rect"]["height"].as_u64().unwrap_or(0) as u32);
                 let (w, h) = if floating && rw >= 100 && rh >= 60 { (rw, rh) } else { FIRST_SIZE };
-                match place(&hub, id, w, h, next_x) {
+                let origin = next_x;
+                match place(&hub, id, w, h, origin) {
                     Ok(output) => {
                         next_x += SPACING;
                         log::info!("app host: window {id} '{title}' ({app_id}) on {output} at {w}x{h}");
-                        let info = WinInfo { title, app_id, output: output.clone(), w, h, frame: None, seq: 0 };
+                        let info = WinInfo { title, app_id, output: output.clone(), origin, w, h, frame: None, seq: 0 };
                         let m = Hub::window_msg(id, &info);
                         hub.wins.lock().unwrap().insert(id, info);
-                        hub.cmd(Cmd::Add(id, output, next_x as u32));
-                        layout(&hub);
+                        hub.cmd(Cmd::Add(id, output));
                         hub.cmd(Cmd::Size(id, w, h));
                         hub.broadcast(m);
                     }
@@ -530,7 +552,6 @@ fn watch_windows(hub: Arc<Hub>, sock: PathBuf) -> Result<()> {
                 hub.broadcast(Msg::Gone { id });
                 if *hub.focused.lock().unwrap() == Some(id) { *hub.focused.lock().unwrap() = None; }
                 if let Err(e) = hub.ipc.lock().unwrap().run(&format!("output {} unplug", w.output)) { log::debug!("app host: {e:#}"); }
-                layout(&hub);
                 log::info!("app host: window {id} closed");
             }
             "title" => {
@@ -562,25 +583,11 @@ fn place(hub: &Hub, id: u32, w: u32, h: u32, x: i32) -> Result<String> {
     Ok(output)
 }
 
-/// sway's layout's extent (outputs never sit left of or above 0,0) to the pointer.
-fn layout(hub: &Hub) {
-    let v = match hub.ipc.lock().unwrap().call(3, "") { Ok(v) => v, Err(e) => { log::warn!("app host: {e:#}"); return } };
-    let (mut w, mut h) = (0, 0);
-    for o in v.as_array().into_iter().flatten().filter(|o| o["active"] != json!(false)) {
-        let r = &o["rect"];
-        w = w.max(r["x"].as_u64().unwrap_or(0) + r["width"].as_u64().unwrap_or(0));
-        h = h.max(r["y"].as_u64().unwrap_or(0) + r["height"].as_u64().unwrap_or(0));
-    }
-    log::debug!("app host: layout {w}x{h}");
-    hub.cmd(Cmd::Layout(w as u32, h as u32));
-}
-
 fn resize(hub: &Hub, id: u32, w: u32, h: u32) {
     let Some(output) = hub.wins.lock().unwrap().get(&id).map(|w| w.output.clone()) else { return };
     let (w, h) = (w.clamp(64, 7680), h.clamp(48, 4320));
     if let Err(e) = hub.ipc.lock().unwrap().run(&format!("output {output} mode --custom {w}x{h}@{REFRESH_HZ}Hz")) { log::warn!("app host: {e:#}"); }
     hub.cmd(Cmd::Size(id, w, h));
-    layout(hub);
 }
 
 // ---------------------------------------------------------------- viewers
@@ -620,17 +627,16 @@ fn serve_client<S: Read + Write + Send + 'static>(hub: Arc<Hub>, mut s: S, write
                 Msg::Resize { id, w, h } => resize(&hub, id, w, h),
                 Msg::Close { id } => { let _ = hub.ipc.lock().unwrap().run(&format!("[con_id={id}] kill")); }
                 Msg::Focus { id } => hub.focus(id),
-                m @ (Msg::Key { .. } | Msg::Button { pressed: true, .. }) => {
-                    let id = match &m { Msg::Key { id, .. } | Msg::Button { id, .. } => *id, _ => 0 };
-                    hub.focus(id);
-                    hub.cmd(Cmd::Input(m));
-                }
-                m @ (Msg::Pointer { .. } | Msg::Button { .. } | Msg::Scroll { .. } | Msg::Release { .. }) => hub.cmd(Cmd::Input(m)),
+                m @ Msg::Key { id, .. } => { hub.focus(id); hub.cmd(Cmd::Input(m)); }
+                m @ Msg::Button { id, pressed: true, .. } => { hub.focus(id); hub.pointer(&m); }
+                m @ (Msg::Pointer { .. } | Msg::Button { .. } | Msg::Scroll { .. }) => hub.pointer(&m),
+                m @ Msg::Release { .. } => { hub.pointer(&m); hub.cmd(Cmd::Input(m)); }
                 m => log::debug!("app host: viewer {cid} sent {m:?}"),
             }
         }
     })();
     hub.clients.lock().unwrap().retain(|c| c.id != cid);
+    hub.pointer(&Msg::Release { id: 0 });
     hub.cmd(Cmd::Input(Msg::Release { id: 0 }));
     log::info!("app host: viewer {cid} gone ({})", r.err().map(|e| format!("{e:#}")).unwrap_or_default());
     Ok(())
@@ -682,7 +688,7 @@ pub fn run(opts: Opts) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let hub = Arc::new(Hub {
         wins: Mutex::new(BTreeMap::new()), clients: Mutex::new(Vec::new()), cmds: Mutex::new(tx), wake: wr,
-        ipc: Mutex::new(Ipc::connect(&sock)?), focused: Mutex::new(None), token: crate::export::token()?,
+        ipc: Mutex::new(Ipc::connect(&sock)?), focused: Mutex::new(None), pointer: Mutex::new((HashSet::new(), 0.0, 0.0)), token: crate::export::token()?,
     });
 
     let unix_path = dir.join("apphost.sock");
@@ -748,5 +754,22 @@ mod tests {
         assert_eq!(to_bgrx(&[255, 0, 0, 9], wl_shm::Format::Bgr888, 1, 1, 4), [0, 0, 255, 255]);
         assert_eq!(to_bgrx(&[0, 0, 255, 9], wl_shm::Format::Rgb888, 1, 1, 4), [0, 0, 255, 255]);
         assert!(rank(wl_shm::Format::Xrgb8888) < rank(wl_shm::Format::Bgr888));
+    }
+
+    #[test]
+    fn pointer_input_becomes_sway_cursor_commands() {
+        let win = |id| (id == 5).then_some((10_000, 800, 600));
+        let mut held = Default::default();
+        let mut cmds = |m| pointer_cmds(&m, win, &mut held);
+        assert_eq!(cmds(Msg::Pointer { id: 5, x: 100.7, y: 2000.0 }), ["seat seat0 cursor set 10100 599"]);
+        assert!(cmds(Msg::Pointer { id: 9, x: 1.0, y: 1.0 }).is_empty(), "no such window");
+        assert_eq!(cmds(Msg::Button { id: 5, button: 0x111, pressed: true }), ["seat seat0 cursor press button3"]);
+        assert!(cmds(Msg::Button { id: 5, button: 0x110, pressed: false }).is_empty(), "never pressed");
+        // Scrolling: whole notches, the rest kept; up is button4.
+        assert!(cmds(Msg::Scroll { id: 5, dx: 0.0, dy: 10.0, discrete: false }).is_empty());
+        assert_eq!(cmds(Msg::Scroll { id: 5, dx: 0.0, dy: 10.0, discrete: false }), ["seat seat0 cursor press button5", "seat seat0 cursor release button5"]);
+        assert_eq!(cmds(Msg::Scroll { id: 5, dx: 0.0, dy: -35.0, discrete: true }).len(), 4);
+        assert_eq!(cmds(Msg::Release { id: 0 }), ["seat seat0 cursor release button3"], "held buttons go up");
+        assert!(cmds(Msg::Release { id: 0 }).is_empty());
     }
 }
