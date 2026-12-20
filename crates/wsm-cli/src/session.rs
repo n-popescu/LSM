@@ -110,9 +110,47 @@ pub fn launcher() -> Result<i32> {
     Ok(0)
 }
 
-/// `wsm session exit`: leave Hyprland. A VM whose screen is a GTK window would die with the
-/// compositor, so it is suspended first.
-pub fn exit(name: &str) -> Result<i32> {
+/// The Linux apps a logout would close (Wayland clients die with the compositor), by class.
+fn open_linux_apps() -> Vec<String> {
+    let mut v: Vec<String> = hypr::clients().into_iter().filter(|c| !is_ours(&c.class) && !c.class.is_empty() && c.class != NOTIFY_CLASS)
+        .map(|c| c.class).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Whether a logout that closes `apps` may go ahead: asked on a terminal; from a key bind, a
+/// notification and a second press within 10 s.
+fn confirm_exit(apps: &[String], marker: &Path) -> bool {
+    use std::io::IsTerminal;
+    let list = apps.join(", ");
+    if std::io::stdin().is_terminal() {
+        eprint!("wsm: logging out closes these Linux apps: {list}\n     (switch modes with `wsm mode toggle` instead to keep them). Log out anyway? [y/N] ");
+        let mut a = String::new();
+        let _ = std::io::stdin().read_line(&mut a);
+        return matches!(a.trim(), "y" | "Y" | "yes");
+    }
+    let fresh = std::fs::metadata(marker).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.elapsed().ok()).is_some_and(|e| e < Duration::from_secs(10));
+    if fresh { let _ = std::fs::remove_file(marker); return true; }
+    let _ = std::fs::write(marker, b"");
+    let _ = Command::new("notify-send").args(["-a", "wsm", "-u", "critical", "Log out closes your Linux apps",
+        &format!("{list}\nPress again within 10 s to log out anyway, or switch modes with the toggle key to keep everything open.")])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    eprintln!("wsm: logging out would close {list}; run it again within 10 s to confirm (or --force)");
+    false
+}
+
+/// `wsm session exit`: leave Hyprland. Linux apps close with it, so with any open it asks first
+/// (switching modes keeps them). A VM whose screen is a GTK window would die with the compositor,
+/// so it is suspended first.
+pub fn exit(name: &str, force: bool) -> Result<i32> {
+    let apps = open_linux_apps();
+    let rt = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    if !force && !apps.is_empty() && !confirm_exit(&apps, &rt.join("wsm-exit-confirm")) {
+        log::info!("session exit: not confirmed ({} Linux apps open)", apps.len());
+        return Ok(1);
+    }
     let d = InstanceDirs::new(&paths::home()?, name);
     if let Some(pid) = provider::running_pid(&d) && crate::desktop::qemu_has_gtk(pid) {
         eprintln!("wsm: suspending '{name}' first (its screen is a GTK window, which would die with Hyprland)");
@@ -350,6 +388,7 @@ impl Agent {
                     if let Err(e) = crate::ensure_running(&self.name, true) { log::warn!("session: SSH did not come up: {e:#}"); continue; }
                     let script = format!("mkdir -p ~/.wsm && umask 077 && printf '%s %s\\n' {port} {} > ~/.wsm/bridge", linuxapps::sq(&token));
                     if let Err(e) = wsm_core::ssh::exec(&t, &[script]) { log::warn!("session: writing ~/.wsm/bridge: {e:#}"); }
+                    if let Err(e) = crate::bridge::ensure(&t) { log::warn!("session: {e:#} (coherence uses the JXA window list, Linux windows open in Safari)"); }
                     match wsm_core::ssh::exec(&t, &[settings::session_script()]) {
                         Ok(o) => for l in String::from_utf8_lossy(&o.stdout).lines() { log::info!("session: {l}"); },
                         Err(e) => log::warn!("session: macOS login/lock settings: {e:#}"),

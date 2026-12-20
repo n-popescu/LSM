@@ -13,7 +13,7 @@ You need a **full base** (`wsm base build --iso ...`). The lite base has no desk
 | Shared session | `wsm mode` (Super+Ctrl+M) | Linux mode / macOS mode: see [SESSION.md](SESSION.md). The everyday way. |
 | Desktop on a workspace | `wsm gui start` / `wsm gui stop` | the macOS desktop fullscreen on its own workspace, hidden again with `stop`; macOS keeps running |
 | Apps as windows | `wsm gui apps` | each macOS window a Hyprland window (what Linux mode does, without the agent) |
-| Linux window in macOS | `wsm linux-window firefox` | one Linux window streamed into a Safari window in macOS |
+| Linux window in macOS | `wsm linux-window firefox` | one Linux window as a native macOS window (WSM Bridge) |
 
 ```sh
 sudo pacman -S --needed wl-clipboard          # clipboard (all of them)
@@ -74,10 +74,13 @@ wsm linux-window firefox          # by class, title or address (hyprctl clients)
 wsm linux-window --stop
 ```
 
-The Linux window is captured with Hyprland's toplevel-export protocol and streamed as MJPEG into a
-Safari window in macOS (`http://10.0.2.2:<port>/<random token>/`; the server listens on the host's
-loopback, and the guest reaches it through QEMU's NAT). Keys typed there go back to the Linux window,
-with Cmd mapped to Ctrl. Limits: keyboard only (no mouse), JPEG quality, 30 fps by default (`--fps`).
+The Linux window is captured with Hyprland's toplevel-export protocol and streamed as MJPEG
+(`http://10.0.2.2:<port>/<random token>/`; the server listens on the host's loopback, and the guest
+reaches it through QEMU's NAT). In macOS it becomes a native window of the WSM Bridge app, with
+the Linux window's title, in Mission Control and Cmd-Tab. Keys typed there go back to the Linux
+window, with Cmd mapped to Ctrl. Resizing the macOS window resizes the Linux one, and closing it
+closes it. Safari is used only when the bridge can't be installed. Limits: keyboard only (no mouse),
+JPEG quality, 30 fps by default (`--fps`).
 macOS mode in the shared session is the better way: there, Linux windows are real windows drawn by
 Hyprland.
 

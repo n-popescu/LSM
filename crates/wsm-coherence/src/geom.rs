@@ -1,4 +1,5 @@
-//! Where macOS's windows are. A JavaScript-for-Automation script in the guest polls
+//! Where macOS's windows are. The WSM Bridge app (`wsmbridge windows`, every 16 ms) or, without it, a
+//! JavaScript-for-Automation script in the guest polls
 //! CGWindowListCopyWindowInfo (front-to-back order, bounds in points = framebuffer pixels on the
 //! non-Retina VGA display) every 50 ms and prints the list as one JSON line whenever it changes. Only
 //! geometry crosses SSH; pixels come from the framebuffer QEMU already has.
@@ -88,6 +89,15 @@ impl Ssh {
     }
 }
 
+/// The window list from the native WSM Bridge when it is installed (16 ms, little CPU), else from the
+/// JXA script on stdin. Both print the same JSON lines.
+pub const WATCH_COMMAND: &str = "b=\"$HOME/Applications/WSM Bridge.app/Contents/MacOS/wsmbridge\"; \
+    if [ -x \"$b\" ]; then \
+      if sudo -n true 2>/dev/null; then exec sudo -n launchctl asuser \"$(id -u)\" \"$b\" windows; else exec \"$b\" windows; fi; \
+    fi; \
+    if sudo -n true 2>/dev/null; then exec sudo -n launchctl asuser \"$(id -u)\" osascript -l JavaScript -; \
+    else exec osascript -l JavaScript -; fi";
+
 /// Keep `out` updated with the guest's window list; reconnects if the stream dies.
 pub fn watch(ssh: Ssh, out: Arc<Mutex<Option<Vec<GWin>>>>, wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
@@ -95,8 +105,9 @@ pub fn watch(ssh: Ssh, out: Arc<Mutex<Option<Vec<GWin>>>>, wake: impl Fn() + Sen
         loop {
             attempt += 1;
             let t = std::time::Instant::now();
-            match ssh.command(GUI_SESSION).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            match ssh.command(WATCH_COMMAND).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
                 Ok(mut ch) => {
+                    // The bridge ignores stdin; the JXA fallback reads its script from it.
                     if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(GUEST_SCRIPT.as_bytes()); }
                     let mut updates = 0u64;
                     for line in BufReader::new(ch.stdout.take().unwrap()).lines().map_while(Result::ok) {
@@ -149,7 +160,9 @@ pub struct HostWin {
 }
 
 pub const MENUBAR_KEY: u64 = 0;
-const SYSTEM: [&str; 2] = ["Window Server", "Dock"];
+/// Not shown on the host: system chrome, and the bridge's views of Linux windows (the Linux window
+/// itself is already there).
+const SYSTEM: [&str; 3] = ["Window Server", "Dock", "WSM Bridge"];
 /// Notification banners: their own host window each (placed top right by the session agent), not
 /// part of the menu bar, which would otherwise stretch down to them.
 const NOTIFY: [&str; 2] = ["NotificationCenter", "Notification Center"];
@@ -252,6 +265,8 @@ mod tests {
         let l = layout(&wins, screen);
         assert_eq!(l[0].rect, Rect::new(0, 0, 1920, 24), "the banner does not stretch the menu bar");
         assert!(l.iter().any(|h| h.key == 7 && h.app == "NotificationCenter"));
+        let l = layout(&[w(3, 2, "WSM Bridge", 0, 100, 100, 640, 480), w(4, 3, "Notes", 0, 0, 30, 400, 300)], screen);
+        assert!(l.iter().all(|h| h.app != "WSM Bridge"), "a Linux window's macOS view is not mirrored back");
         let f = fake("1:0,0,100,80;2:50,50,200,100:Notes");
         assert_eq!(f.len(), 2);
         assert_eq!(f[1].owner, "Notes");

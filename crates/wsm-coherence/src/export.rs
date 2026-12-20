@@ -1,7 +1,8 @@
 //! Linux window -> macOS: capture one Hyprland window (even on a workspace you aren't looking at)
 //! with hyprland-toplevel-export, JPEG-encode it, and serve it as an MJPEG page on loopback. macOS
-//! opens the page in Safari at 10.0.2.2 (QEMU's user network maps that to the host's 127.0.0.1).
-//! Keys typed in that Safari window come back and go to the Linux window via `hyprctl sendshortcut`,
+//! shows it in a real macOS window with the WSM Bridge app (`wsmbridge view`; Safari opens the page
+//! when the bridge isn't installed), at 10.0.2.2 (QEMU's user network maps that to the host's
+//! 127.0.0.1). Resizing or closing that window resizes or closes the Linux one. Keys typed in it come back and go to the Linux window via `hyprctl sendshortcut`,
 //! with Cmd mapped to Ctrl so Cmd+C / Cmd+V do what a Mac user expects.
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -184,6 +185,25 @@ pub fn keysym(key: &str) -> Option<(String, bool)> {
     ch.is_ascii_alphanumeric().then(|| (ch.to_string(), false))
 }
 
+/// The Hyprland side of a viewer's resize or close.
+fn window_op(addr: &str, op: &str, body: &str) {
+    let Some(args) = window_op_args(addr, op, body) else { return };
+    log::info!("viewer: hyprctl {}", args.join(" "));
+    let _ = std::process::Command::new("hyprctl").args(&args).output();
+}
+
+pub fn window_op_args(addr: &str, op: &str, body: &str) -> Option<Vec<String>> {
+    match op {
+        "/close" => Some(vec!["dispatch".into(), "closewindow".into(), format!("address:{addr}")]),
+        "/resize" => {
+            let v: serde_json::Value = serde_json::from_str(body).ok()?;
+            let (w, h) = (v["w"].as_u64()?.clamp(50, 16384), v["h"].as_u64()?.clamp(50, 16384));
+            Some(vec!["dispatch".into(), "resizewindowpixel".into(), format!("exact {w} {h},address:{addr}")])
+        }
+        _ => None,
+    }
+}
+
 fn send_key(addr: &str, body: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else { return };
     let key = v["key"].as_str().unwrap_or("");
@@ -245,6 +265,13 @@ fn handle(mut s: TcpStream, token: &str, title: &str, addr: &str, shared: Shared
             send_key(addr, &String::from_utf8_lossy(&body));
             s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
         }
+        // From the native viewer (WSM Bridge): the macOS window was resized or closed.
+        ("POST", "/resize") | ("POST", "/close") => {
+            let mut body = vec![0u8; len.min(4096)];
+            r.read_exact(&mut body)?;
+            window_op(addr, rest, &String::from_utf8_lossy(&body));
+            s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
+        }
         _ => s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?,
     }
     Ok(())
@@ -273,6 +300,14 @@ pub fn token() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_resize_and_close() {
+        assert_eq!(window_op_args("0xab", "/close", "{}").unwrap(), ["dispatch", "closewindow", "address:0xab"]);
+        assert_eq!(window_op_args("0xab", "/resize", r#"{"w":800,"h":600}"#).unwrap()[2], "exact 800 600,address:0xab");
+        assert_eq!(window_op_args("0xab", "/resize", r#"{"w":1,"h":99999}"#).unwrap()[2], "exact 50 16384,address:0xab");
+        assert!(window_op_args("0xab", "/resize", "nope").is_none());
+    }
 
     #[test]
     fn keys_map_to_keysyms() {

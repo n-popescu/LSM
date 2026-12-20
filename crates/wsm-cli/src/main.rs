@@ -2,6 +2,8 @@
 mod console;
 mod daemon;
 #[cfg(unix)]
+mod bridge;
+#[cfg(unix)]
 mod desktop;
 mod doctor;
 mod jobs;
@@ -105,8 +107,8 @@ enum Cmd {
         #[arg(long)]
         no_clipboard: bool,
     },
-    /// Show a Linux window inside macOS (Hyprland): streamed live into a Safari window in the guest,
-    /// with keyboard input going back to it. Match by class, title or address; --stop ends all.
+    /// Show a Linux window inside macOS (Hyprland): streamed live into a native macOS window (the WSM
+    /// Bridge app), with keyboard input, resize and close going back to it. Match by class, title or address; --stop ends all.
     LinuxWindow {
         window: Option<String>,
         #[arg(long, default_value_t = 30)]
@@ -286,8 +288,13 @@ enum SessionCmd {
     },
     /// Start Hyprland in macOS mode and suspend the VM on logout (the "macOS (wsm)" login session)
     Start,
-    /// Log out of Hyprland (suspends a VM whose screen is a GTK window first)
-    Exit,
+    /// Log out of Hyprland. Linux apps close with it, so with any open it asks first (switching modes
+    /// with `wsm mode toggle` keeps everything open); suspends a VM whose screen is a GTK window first
+    Exit {
+        /// Log out without asking
+        #[arg(long)]
+        force: bool,
+    },
     /// Open the macOS app launcher (macOS mode)
     Launcher,
 }
@@ -479,7 +486,7 @@ fn run() -> Result<i32> {
             match c {
                 SessionCmd::Agent { mode } => session::agent(&name, mode.as_deref()),
                 SessionCmd::Start => session::start(&name),
-                SessionCmd::Exit => session::exit(&name),
+                SessionCmd::Exit { force } => session::exit(&name, force),
                 SessionCmd::Launcher => session::launcher(),
             }
         }

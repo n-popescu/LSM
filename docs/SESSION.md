@@ -63,8 +63,29 @@ Hyprland config and starts the agent in macOS mode. When you log out, it suspend
 (`on_exit = "suspend"`; the alternatives are `keep` and `shutdown`). The toggle key still takes you
 to Linux mode whenever you want.
 
-To log out safely from either session, run `wsm session exit`. If the VM's screen is a GTK window, it
-suspends the VM first, because that window, and the VM with it, dies with the compositor.
+### Switch modes, don't log out
+
+Both modes are the **same login session**: one Hyprland, one macOS user session, the same apps.
+Switching with the toggle key (or `wsm mode toggle`) never closes anything. A Discord call, a game, a
+download or a terminal started in Linux mode keeps running in macOS mode (floating over the macOS
+desktop, and in the Dock as its stand-in), and every macOS app stays open when you go back. The two
+login-manager entries only choose which mode you start in, so pick one and toggle from there.
+`[session] start_mode = "macos"` makes your normal Hyprland start in macOS mode too.
+
+Logging out is different. Linux apps are Wayland clients, and they close when Hyprland exits. No
+compositor can keep them alive across a logout. macOS survives a logout: the "macOS (wsm)" session
+suspends the VM, which keeps its apps open (GPU instances are paused in memory), and a plain
+Hyprland session leaves it running.
+
+`wsm session exit` is the safe way to log out. If Linux apps are open, it lists them and asks first:
+on a terminal it prompts, and from a key bind it shows a notification so a second press within 10
+seconds confirms. `--force` skips the question. If the VM's screen is a GTK window, it suspends the
+VM first, because that window, and the VM with it, dies with the compositor. Bind it in place of
+Hyprland's own `exit`:
+
+```ini
+bind = SUPER SHIFT, E, exec, wsm session exit
+```
 
 ## The two modes
 
@@ -88,7 +109,8 @@ suspends the VM first, because that window, and the VM with it, dies with the co
 - **Each macOS window is its own Hyprland window**, labelled `wsm.macos.<app>` (Safari is
   `wsm.macos.safari`), and the macOS menu bar is a window of its own. Tile, float and move them
   between workspaces like any Linux app.
-- Window positions come from macOS (polled every 50 ms over SSH); pixels come from QEMU's VNC socket.
+- Window positions come from macOS through the WSM Bridge app (every 16 ms over one SSH stream;
+  without the app, a JXA script every 50 ms); pixels come from QEMU's VNC socket.
   Each window shows only its own part of the macOS screen. Menus and popups appear inside the window
   that owns them. Clicking a window raises the macOS app underneath it. Closing one sends Cmd+W.
 - macOS decides window sizes, so float them rather than tiling them:
@@ -101,6 +123,25 @@ suspends the VM first, because that window, and the VM with it, dies with the co
 **Switching back to Linux mode** restores everything: the bar, your binds, the workspace you were on.
 Every window that macOS mode moved returns to its own workspace, tiled again if it was tiled. Windows
 opened in macOS mode join the workspace you return to.
+
+## The WSM Bridge app
+
+wsm ships a small native macOS app, **WSM Bridge**, and installs it in the guest at
+`~/Applications/WSM Bridge.app` when the session agent starts (and on `wsm linux-window`). It is
+updated whenever wsm brings a new version. It is the one way in and out of macOS for things the
+desktop needs:
+
+- **Window list** for Linux mode (`wsmbridge windows`): a native CoreGraphics query every 16 ms,
+  streamed over one SSH connection, which replaces a JXA script polled every 50 ms. Windows follow
+  macOS moves within a frame, and the guest uses less CPU.
+- **Linux windows as macOS windows** (`wsm linux-window`): each one is a real macOS window (its own
+  title, Mission Control, Cmd-Tab, resize, close) instead of a Safari tab. Typing goes back to the
+  Linux window with Cmd as Ctrl. Resizing the macOS window resizes the Linux one, and closing it
+  closes the Linux window.
+
+It is built from `macos/bridge` on a macOS CI runner (universal, ad-hoc signed) and embedded in
+`wsm`. `wsm doctor` says whether the guest has the current version. Without it, wsm falls back to
+the JXA window list and Safari.
 
 ## Apps: one list for both systems
 
@@ -338,10 +379,12 @@ Keys use Hyprland's bind syntax (`MODS, key`). Changes apply the next time the a
 - **Keyboard layouts** without a macOS equivalent in wsm's table are left for you to set in macOS.
 - **Spotlight** needs indexing, which costs CPU for a while after the first boot.
 - **Quitting a stand-in closes the Linux app**, including when macOS shuts down or logs out.
+- **Logging out of Hyprland closes Linux apps** (see [Switch modes, don't log out](#switch-modes-dont-log-out)).
 - **Tested here**: the Linux side of all of the above (Hyprland events, the bridge, D-Bus tray
   reading, MIME translation, path mapping, the clipboard watcher logic, sound through suspend and
-  resume). The macOS-side scripts (osacompile, PlistBuddy, JXA, sfltool) are syntax-checked but need
-  a real macOS guest to prove. If something does not work, `wsm logs wsm -g session` says which step
+  resume). The WSM Bridge app is built and tested on a real Mac in CI (window list, a Linux window
+  as a native window, keys back). The other macOS-side scripts (osacompile, PlistBuddy, JXA, sfltool)
+  are syntax-checked but need a real macOS guest to prove. If something does not work, `wsm logs wsm -g session` says which step
   failed.
 
 ## Troubleshooting

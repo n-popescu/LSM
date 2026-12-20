@@ -185,7 +185,7 @@ fn linux_pids(d: &InstanceDirs) -> Vec<PathBuf> {
 }
 
 /// Linux window -> macOS: capture it (hyprland-toplevel-export, works on hidden workspaces), serve it
-/// on loopback, open it in Safari in the guest at 10.0.2.2.
+/// on loopback, show it in the guest (10.0.2.2) as a native window of the WSM Bridge (Safari without it).
 pub fn linux_window(name: &str, sel: Option<String>, fps: u32, stop: bool) -> Result<i32> {
     let d = dirs(name)?;
     if stop {
@@ -215,10 +215,13 @@ pub fn linux_window(name: &str, sel: Option<String>, fps: u32, stop: bool) -> Re
     std::fs::write(&pidf, child.id().to_string())?;
     log::info!("linux-window: streaming '{title}' ({class}, {addr}) on port {port} at {fps} fps (pid {})", child.id());
     let url = format!("http://10.0.2.2:{port}/{token}/");
-    // Open in the logged-in user's GUI session.
-    let open = format!("if sudo -n true 2>/dev/null; then sudo -n launchctl asuser \"$(id -u)\" open -a Safari '{url}'; else open -a Safari '{url}'; fi");
-    crate::pooled_exec(name, vec![open], false)?;
-    println!("'{title}' ({class}) is showing in macOS Safari; type there to control it. `wsm linux-window --stop` ends it.");
+    let (m, key) = crate::target_for(name)?;
+    let t = wsm_core::ssh::Target { user: &m.user, port: m.ssh_port, key: &key };
+    let native = match crate::bridge::ensure(&t) { Ok(()) => true, Err(e) => { log::warn!("linux-window: {e:#}; using Safari"); false } };
+    // Opens in the logged-in user's GUI session.
+    crate::pooled_exec(name, vec![crate::bridge::view_command(&url, &format!("{title} (Linux)"))], false)?;
+    if native { println!("'{title}' ({class}) is a macOS window now; type in it, resize or close it there. `wsm linux-window --stop` ends it."); }
+    else { println!("'{title}' ({class}) is showing in macOS Safari; type there to control it. `wsm linux-window --stop` ends it."); }
     Ok(0)
 }
 

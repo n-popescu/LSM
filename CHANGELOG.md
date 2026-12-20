@@ -2,6 +2,21 @@
 
 ## Unreleased (Linux fork)
 
+### WSM Bridge: a native macOS helper app
+- `macos/bridge`: a Swift app built (universal, ad-hoc signed) and tested on a macOS CI runner, committed
+  as `packaging/macos/WSM-Bridge.zip`, embedded in `wsm` and installed or updated in the guest by the
+  session agent and `wsm linux-window`.
+- Linux mode's window list comes from `wsmbridge windows` (CoreGraphics, 16 ms, one SSH stream)
+  instead of a JXA script polled every 50 ms; the JXA script stays as the fallback.
+- `wsm linux-window` shows the Linux window as a real macOS window instead of a Safari tab: its own
+  title, Mission Control, Cmd-Tab; resizing or closing it resizes or closes the Linux window.
+- `wsm doctor` checks the guest's bridge version.
+
+### One session for both modes
+- `wsm session exit` lists the Linux apps a logout would close and asks first (a prompt on a terminal;
+  from a key bind, a notification and a second press within 10 s; `--force` skips it). Switching modes
+  never closes anything.
+
 ### Paravirtual GPU on Linux (Metal in macOS on the host's GPU)
 - `wsm create --gpu` on Linux runs upstream reims-vgpu: macOS gets the `reims-graphics-pci` device and
   its Metal driver; the host runs the work on its GPU through Vulkan (NVIDIA, AMD, Intel).

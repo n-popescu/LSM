@@ -601,6 +601,21 @@ fn guest_gpu_check(r: &mut Report, n: &str, m: &wsm_core::manifest::Manifest, d:
         "`wsm logs qemu` and serial.log; the OpenCore image is regenerated at create/resolution (reims-vgpu kexts in EFI/OC/Kexts)");
 }
 
+/// The native helper app in the guest: present and the version this wsm ships?
+#[cfg(target_os = "linux")]
+fn bridge_check(r: &mut Report, n: &str, m: &wsm_core::manifest::Manifest, d: &paths::InstanceDirs) {
+    let key = d.keys().join("id_ed25519");
+    let t = wsm_core::ssh::Target { user: &m.user, port: m.ssh_port, key: &key };
+    let cmd = format!("cat {}/Contents/Resources/version 2>/dev/null", crate::bridge::APP);
+    let Ok(o) = wsm_core::ssh::exec(&t, &[cmd]) else { return };
+    let have = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let want = crate::bridge::version();
+    r.check(have == want, Status::Warn, &format!("'{n}' WSM Bridge"), format!("installed ({want}): native window list and Linux windows"),
+        if have.is_empty() { "not installed: coherence uses the slower JXA window list and Linux windows open in Safari".to_string() }
+        else { format!("version {have}, this wsm ships {want}") },
+        "the session agent installs it at startup (`wsm mode linux`), as does `wsm linux-window`");
+}
+
 /// "26.4.1" >= (26, 4)?
 #[cfg(target_os = "linux")]
 fn macos_at_least(ver: &str, min: (u32, u32)) -> bool {
@@ -644,6 +659,7 @@ fn running_checks(r: &mut Report, n: &str, m: &wsm_core::manifest::Manifest, d: 
     if banner && m.gpu {
         guest_gpu_check(r, n, m, d);
     }
+    if banner { bridge_check(r, n, m, d); }
     r.check(banner, Status::Warn, &format!("'{n}' SSH"), format!("port {} answers", m.ssh_port), format!("port {} does not answer yet", m.ssh_port),
         "still booting, or sshd is down: `wsm shell --serial`");
     match health::measure(pid, Duration::from_secs(1)) {

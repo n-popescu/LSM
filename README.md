@@ -31,7 +31,7 @@ wsm mode       # switch the whole desktop between Linux and macOS (or Super+Ctrl
 
 | | |
 |---|---|
-| **Two modes, one key** | *Linux mode*: your Hyprland, bar and binds; every macOS window is a Hyprland window. *macOS mode*: the macOS desktop, menu bar and Dock fill the screen; Linux windows float on top, drawn natively by your GPU, so games run at full speed. Super+Ctrl+M switches in a fraction of a second. A "macOS (wsm)" entry in your login manager boots straight into macOS mode. |
+| **Two modes, one key** | *Linux mode*: your Hyprland, bar and binds; every macOS window is a Hyprland window. *macOS mode*: the macOS desktop, menu bar and Dock fill the screen; Linux windows float on top, drawn natively by your GPU, so games run at full speed. Super+Ctrl+M switches in a fraction of a second, inside the same session: nothing closes, so a Discord call or a game started in one mode carries on in the other. A "macOS (wsm)" entry in your login manager boots straight into macOS mode. |
 | **One app list** | macOS apps in rofi, wofi, fuzzel and menus, with their icons, and in Waybar's taskbar. Linux apps in Spotlight, Launchpad, Finder and the Dock, running, raising and quitting like Mac apps. |
 | **Same files** | Your Desktop, Documents, Downloads, Music, Pictures and Videos in macOS (`~/Linux`, in Finder's sidebar). The macOS home in your file manager. |
 | **Open With** | Linux files in macOS apps, and macOS files in Linux apps, from the file manager's "Open With". A Linux browser can be macOS's default browser. |
@@ -108,7 +108,7 @@ terminal.
 | `wsm open-app APP [FILES...]` | open a macOS app, optionally with files or URLs |
 | `wsm clip push\|pull\|sync` | clipboard with macOS (the session runs `sync`) |
 | `wsm gui start\|stop\|apps\|logout\|status` | the macOS desktop on a workspace, or its windows as Hyprland windows, without the session |
-| `wsm linux-window CLASS` / `--stop` | stream one Linux window into macOS |
+| `wsm linux-window CLASS` / `--stop` | show one Linux window in macOS as a native window (WSM Bridge app) |
 | `wsm resolution [WxH\|auto]` | the macOS desktop size (from the next cold boot) |
 | `wsm tune [--undo]` | turn off the macOS effects that cost most without a GPU |
 | `wsm background [always\|on-demand\|off]` | keep the VM running in the background, or not |
