@@ -39,6 +39,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import Carbon.HIToolbox
 import Compression
 import ImageIO
 
@@ -885,6 +886,10 @@ final class AppView: NSView {
     }
 
     func key(_ code: UInt16, _ down: Bool) {
+        // On an ISO keyboard macOS swaps the codes of the key left of 1 (10 there) and the key
+        // right of left Shift (50); the table is for ANSI.
+        let iso = Int(KBGetLayoutType(Int16(LMGetKbdType()))) == kKeyboardISO
+        let code = iso && code == 10 ? 50 : iso && code == 50 ? 10 : code
         guard let k = macToEvdev[code] else { return }
         msg(69) { $0.u32(k); $0.u8(down ? 1 : 0) }
     }
