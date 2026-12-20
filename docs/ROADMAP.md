@@ -12,14 +12,15 @@ Ctrl/Cmd swap. See [SESSION.md](SESSION.md).
 To prove on a real Hyprland + macOS guest (the Linux side is tested; the macOS-side scripts are
 syntax-checked only):
 - stand-in apps with document types and URL schemes (`on open`, `on open location`, lsregister);
-- the JXA pasteboard watcher (images, files) and the "Linux" tray menu app;
+- the JXA pasteboard watcher (images, files); the WSM Bridge's tray and window list inside a real
+  guest (they pass on a macOS CI runner against a fake host);
 - input-source switching (Text Input Sources from JXA), appearance and wallpaper via System Events;
 - the Finder sidebar entry (`sfltool`) and WebDAV mounts at `~/Linux`;
 - notification banners as separate windows (owner names on Tahoe).
 
 Next:
 - Linux app menus in the macOS menu bar (dbusmenu/global menu → the stand-in's menu bar).
-- Tray icons with their real images, and menu updates pushed instead of polled.
+- Tray: checkmark/radio entries, menu icons, icon updates pushed (D-Bus signals) instead of polled.
 - Drag and drop between macOS windows and Linux windows.
 - macOS notifications as native Linux notifications (notify-send) instead of banner windows.
 - Language/locale sync (needs a macOS logout to apply).

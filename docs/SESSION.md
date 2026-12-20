@@ -252,11 +252,14 @@ the VM is suspended and plugged back in on resume. `audio = "off"` removes it.
 
 ## Tray icons
 
-- **Linux tray icons in macOS** (experimental): the icons in Waybar's tray (Steam, Discord,
-  nm-applet, anything using StatusNotifierItem) appear in macOS's menu bar under one "Linux" menu,
-  with one submenu per icon. "Open" is the icon's click, and their own menus are there too. The list
-  refreshes every few seconds. It needs a tray host on Linux (Waybar's `tray` module, or any
-  StatusNotifierWatcher). `tray = false` turns it off.
+- **Linux tray icons in macOS**: each icon in Waybar's tray (Steam, Discord, nm-applet, anything
+  using StatusNotifierItem) gets its own item in macOS's menu bar, with its real icon (the app's
+  pixmap or its themed icon; SVG icons need `rsvg-convert` or ImageMagick). Its menu has
+  "Open <app>" (the icon's click) and then the app's own menu, submenus and greyed-out entries
+  included. Icons come and go with the apps, and changes show within 2 seconds. The WSM Bridge app
+  does this; without it, a text-only "Linux" menu with one submenu per icon takes its place. It needs
+  a tray host on Linux (Waybar's `tray` module, or any StatusNotifierWatcher). `tray = false` turns
+  it off.
 - **macOS menu bar extras in Linux mode** need nothing: they are part of the macOS menu bar, which
   Linux mode shows as its own window.
 
@@ -374,8 +377,8 @@ Keys use Hyprland's bind syntax (`MODS, key`). Changes apply the next time the a
 - **Stacking**: Linux windows are always above the macOS desktop and its windows. A macOS window
   cannot sit in front of a Linux window, so move the Linux window or use Cmd-Tab.
 - **Files outside the shared folders** are copied, not shared, when opened or pasted across systems.
-- **Tray menus** are text only (no icons inside menus), and they refresh every few seconds, not
-  instantly.
+- **Tray menus** have no icons next to their entries, and they update every 2 seconds, not instantly.
+  Checkmarks and radio items show as plain entries.
 - **Keyboard layouts** without a macOS equivalent in wsm's table are left for you to set in macOS.
 - **Spotlight** needs indexing, which costs CPU for a while after the first boot.
 - **Quitting a stand-in closes the Linux app**, including when macOS shuts down or logs out.
@@ -403,7 +406,7 @@ Start with `wsm doctor` (Desktop section), then `wsm logs wsm -g session`.
 | Clipboard images or files don't cross | `wsm logs wsm -g clipboard`; `wl-paste --list-types` on Linux |
 | No sound from macOS | `wsm doctor` (Desktop → sound); `pactl list short sinks`; the VM must have been started after setting `audio` |
 | Appearance doesn't follow | allow wsm to control "System Events" in macOS (System Settings → Privacy & Security → Automation) |
-| No "Linux" menu in the macOS menu bar | is Waybar's `tray` module on? `busctl --user tree org.kde.StatusNotifierWatcher` |
+| No Linux tray icons in the macOS menu bar | is Waybar's `tray` module on? `busctl --user tree org.kde.StatusNotifierWatcher` |
 | Spotlight misses Linux apps | `mdutil -s /` in macOS: indexing must be enabled |
 | Stand-in does nothing | in macOS: `cat ~/.wsm/bridge`, then `curl http://10.0.2.2:PORT/TOKEN/alive/firefox` |
 | Super shortcuts go to Hyprland in macOS mode | another `submap` in your config? `hyprctl submap` |

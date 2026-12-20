@@ -11,6 +11,10 @@
 - `wsm linux-window` shows the Linux window as a real macOS window instead of a Safari tab: its own
   title, Mission Control, Cmd-Tab; resizing or closing it resizes or closes the Linux window.
 - `wsm doctor` checks the guest's bridge version.
+- Linux tray icons are separate macOS menu bar items with their real icons and menus (`wsmbridge tray`,
+  served by the app bridge as `tray/list` + `trayicon/<id>` PNGs), instead of one text "Linux" menu.
+- wsm-coherence restarts onto the bridge's window list as soon as the bridge is first installed.
+- `macos/bridge/fetch-ci-build.sh` puts CI's build of a commit into `packaging/macos`.
 
 ### One session for both modes
 - `wsm session exit` lists the Linux apps a logout would close and asks first (a prompt on a terminal;

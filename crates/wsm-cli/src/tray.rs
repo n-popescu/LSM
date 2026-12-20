@@ -81,7 +81,7 @@ pub fn pick_pixmap(v: &Value) -> Option<(u32, u32, Vec<u8>)> {
         (w > 0 && h > 0 && px.len() == (w * h * 4) as usize).then_some((w, h, px))
     }).min_by_key(|(w, _, _)| (*w as i64 - ICON_PX as i64).abs())?;
     let (w, h, mut px) = best;
-    for p in px.chunks_exact_mut(4) { p.rotate_left(1); } // ARGB -> RGBA
+    for p in px.as_chunks_mut::<4>().0 { p.rotate_left(1); } // ARGB -> RGBA
     Some((w, h, px))
 }
 
