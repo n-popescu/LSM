@@ -13,12 +13,17 @@
 #   sudo packaging/linux/installer-from-pkg.sh InstallAssistant.pkg "macOS Tahoe 26.7.4.img"
 #
 # Root: creating, mounting and filling an HFS+ volume. Needs hfsprogs (mkfs.hfsplus), parted,
-# util-linux, cpio, python3 and 7z. Scratch space: about the size of SharedSupport.dmg again, next
+# util-linux, cpio, python3 and 7z; pbzx.py and bxdiff.py next to it. Scratch space: about the size of SharedSupport.dmg again, next
 # to the output (WSM_INSTALLER_TMP to put it elsewhere).
 set -euo pipefail
+# Never stop silently: name the command that failed.
+trap 'printf "error: line %s: %s failed (status %s)\n" "$LINENO" "$BASH_COMMAND" "$?" >&2' ERR
 
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+# Exactly LENGTH bytes of the package from OFFSET. (Not `tail | head -c`: head closes the pipe
+# early, tail dies of SIGPIPE, and pipefail turns that into a failure.)
+range() { dd if="$pkg" iflag=skip_bytes,count_bytes skip="$1" count="$2" bs=4M status=none; }
 
 [[ $# -eq 2 ]] || die "usage: sudo $0 InstallAssistant.pkg OUTPUT.img"
 [[ $EUID -eq 0 ]] || die "run it with sudo: it creates and mounts an HFS+ volume"
@@ -64,8 +69,8 @@ read -r _ ss_off ss_len ss_enc <<<"$(grep '^SharedSupport.dmg ' <<<"$members")" 
 (( ss_off + ss_len <= $(stat -c %s "$pkg") )) || die "the package is incomplete (download not finished?)"
 
 # Which installer: the app's name comes from the payload.
-app=$(tail -c +"$((pay_off + 1))" "$pkg" | head -c "$pay_len" | python3 -I "$here/pbzx.py" | cpio -t --quiet 2>/dev/null \
-    | sed -n 's|^\./Applications/\(Install macOS [^/]*\.app\)$|\1|p' | head -1)
+app=$(range "$pay_off" "$pay_len" | python3 -I "$here/pbzx.py" | cpio -t --quiet 2>/dev/null \
+    | sed -n 's|^\./Applications/\(Install macOS [^/]*\.app\)$|\1|p')
 [[ -n $app ]] || die "no 'Install macOS *.app' in the payload"
 vol=${app%.app}
 say "$app, SharedSupport.dmg $(( ss_len / 1048576 )) MiB"
@@ -85,7 +90,7 @@ mnt=$(mktemp -d)
 mount -t hfsplus -o rw "$part" "$mnt"
 
 say "installing the app"
-tail -c +"$((pay_off + 1))" "$pkg" | head -c "$pay_len" | python3 -I "$here/pbzx.py" | (cd "$mnt" && cpio -idm --quiet --no-absolute-filenames)
+range "$pay_off" "$pay_len" | python3 -I "$here/pbzx.py" | (cd "$mnt" && cpio -idm --quiet --no-absolute-filenames)
 mv "$mnt/Applications/$app" "$mnt/"
 rmdir "$mnt/Applications"
 ss="$mnt/$app/Contents/SharedSupport"
@@ -93,23 +98,37 @@ mkdir -p "$ss"; chmod 0755 "$ss"
 
 say "copying SharedSupport.dmg (several minutes)"
 dd if="$pkg" of="$ss/SharedSupport.dmg" iflag=skip_bytes,count_bytes skip="$ss_off" count="$ss_len" bs=16M status=progress
+[[ $(stat -c %s "$ss/SharedSupport.dmg") -eq $ss_len ]] || die "SharedSupport.dmg came out short (disk full?)"
 chmod 0644 "$ss/SharedSupport.dmg"
 
-# BaseSystem: SharedSupport.dmg holds the update zip (com_apple_MobileAsset_MacSoftwareUpdate/*.zip),
-# whose AssetData/Restore has the BaseSystem image (x86_64BaseSystem.dmg in universal installers).
-say "extracting BaseSystem"
+# BaseSystem: SharedSupport.dmg holds the update zip (com_apple_MobileAsset_MacSoftwareUpdate/*.zip).
+# Older installers have the image in its AssetData/Restore ([x86_64]BaseSystem.dmg). Tahoe 26.7+ has
+# only AssetData/payloadv2/basesystem_patches/x86_64BaseSystem.dmg, a BXDIFF50 "patch" against an
+# empty source: bxdiff.py rebuilds the image from it. Either way Restore/BaseSystem.chunklist
+# describes the result and is checked.
+say "extracting BaseSystem (the update zip first: several minutes)"
 tmp=$(mktemp -d "${WSM_INSTALLER_TMP:-$(dirname "$out")}/.wsm-installer.XXXXXX")
-zip=$(7z l -slt "$ss/SharedSupport.dmg" | sed -n 's|^Path = \(.*com_apple_MobileAsset_MacSoftwareUpdate/[^/]*\.zip\)$|\1|p' | head -1)
+zip=$(7z l -slt "$ss/SharedSupport.dmg" | sed -n 's|^Path = \(.*com_apple_MobileAsset_MacSoftwareUpdate/[^/]*\.zip\)$|\1|p' | sed -n 1p)
 [[ -n $zip ]] || die "no MacSoftwareUpdate zip in SharedSupport.dmg"
 7z e -y -o"$tmp" "$ss/SharedSupport.dmg" "$zip" >/dev/null
 z="$tmp/$(basename "$zip")"
-listing=$(7z l -slt "$z" | sed -n 's|^Path = \(AssetData/Restore/.*BaseSystem\.\(dmg\|chunklist\)\)$|\1|p')
-dmg=$(grep -m1 'x86_64BaseSystem\.dmg$' <<<"$listing" || grep -m1 'BaseSystem\.dmg$' <<<"$listing") || die "no BaseSystem.dmg in the update zip"
-chunk=${dmg%.dmg}.chunklist
-mkdir -p "$mnt/BaseSystem"
+listing=$(7z l -slt "$z" | sed -n 's#^Path = \(AssetData/.*BaseSystem\.\(dmg\|chunklist\)\)$#\1#p')
+dmg=$(grep -m1 '^AssetData/Restore/x86_64BaseSystem\.dmg$' <<<"$listing" \
+    || grep -m1 '^AssetData/Restore/BaseSystem\.dmg$' <<<"$listing" \
+    || grep -m1 '^AssetData/payloadv2/basesystem_patches/x86_64BaseSystem\.dmg$' <<<"$listing") \
+    || die "no x86-64 BaseSystem in the update zip"
+chunk=$(grep -m1 '^AssetData/Restore/\(x86_64\)\?BaseSystem\.chunklist$' <<<"$listing") || die "no BaseSystem.chunklist in the update zip"
 7z e -y -o"$tmp/bs" "$z" "$dmg" "$chunk" >/dev/null
-mv "$tmp/bs/$(basename "$dmg")" "$mnt/BaseSystem/BaseSystem.dmg"
-[[ -f "$tmp/bs/$(basename "$chunk")" ]] && mv "$tmp/bs/$(basename "$chunk")" "$mnt/BaseSystem/BaseSystem.chunklist"
+rm -f "$z"
+mkdir -p "$mnt/BaseSystem"
+src="$tmp/bs/$(basename "$dmg")"
+if [[ $(head -c 8 "$src") == BXDIFF50 ]]; then
+    say "rebuilding BaseSystem.dmg from its BXDIFF50 form"
+    python3 -I "$here/bxdiff.py" "$src" "$mnt/BaseSystem/BaseSystem.dmg" "$tmp/bs/$(basename "$chunk")"
+else
+    mv "$src" "$mnt/BaseSystem/BaseSystem.dmg"
+fi
+cp "$tmp/bs/$(basename "$chunk")" "$mnt/BaseSystem/BaseSystem.chunklist"
 rm -rf "$tmp"; tmp=""
 
 sync
