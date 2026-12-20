@@ -14,7 +14,8 @@ serde_json.workspace = true
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-rustix = { version = "1", features = ["event", "fs", "mm", "net", "process"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "pipe", "process"] }
 wayland-backend = "0.3"
 wayland-scanner = "0.31"
 jpeg-encoder = "0.7"

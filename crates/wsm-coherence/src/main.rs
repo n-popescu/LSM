@@ -22,12 +22,17 @@ mod keys;
 mod rfb;
 #[cfg(target_os = "linux")]
 mod tile;
+#[cfg(target_os = "linux")]
+mod apphost;
+#[cfg(target_os = "linux")]
+mod appwire;
 
 #[cfg(target_os = "linux")]
 fn main() {
-    let export = std::env::args().nth(1).is_some_and(|a| a.starts_with("--export"));
+    let first = std::env::args().nth(1).unwrap_or_default();
+    let export = first.starts_with("--export");
     wsm_core::logging::init(wsm_core::paths::home().ok().as_deref(), wsm_core::logging::Config {
-        component: if export { "linux-window" } else { "coherence" }, stderr_default: log::LevelFilter::Warn, verbose: 0 });
+        component: if export { "linux-window" } else if first.starts_with("--app-") { "apphost" } else { "coherence" }, stderr_default: log::LevelFilter::Warn, verbose: 0 });
     if let Err(e) = run() {
         log::error!("exiting: {e:#}");
         eprintln!("wsm-coherence: {e:#}");
@@ -40,6 +45,8 @@ fn main() {
 fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--export" || a == "--export-test") { return run_export(&args); }
+    if args.first().is_some_and(|a| a == "--app-run") { return apphost::launch(&args[1..]); }
+    if args.first().is_some_and(|a| a == "--app-host") { return run_app_host(&args[1..]); }
     let mut a = args.into_iter();
     let (mut vnc, mut port, mut user, mut key, mut fake, mut dump, mut stats, mut exit_after) =
         (None, None, None, None, None, None, false, None);
@@ -77,6 +84,19 @@ fn run() -> anyhow::Result<()> {
     log::info!("{:?} mode{}: display {}, geometry from {}", mode, if control { " (switchable)" } else { "" }, vnc.display(),
         ssh.as_ref().map(|s| format!("SSH port {}", s.port)).unwrap_or_else(|| "--fake".into()));
     app::run(app::Opts { vnc, ssh, fake, dump, stats, exit_after, mode, window, control, swap_ctrl_cmd: swap, host_cursor, gpu })
+}
+
+/// `--app-host [--port N] [--kb-layout L] [--kb-variant V] [--kb-options O] [--sway PATH]`.
+#[cfg(target_os = "linux")]
+fn run_app_host(args: &[String]) -> anyhow::Result<()> {
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    apphost::run(apphost::Opts {
+        port: get("--port").map(|v| v.parse()).transpose()?.unwrap_or(0),
+        layout: get("--kb-layout").unwrap_or_else(|| "us".into()),
+        variant: get("--kb-variant").unwrap_or_default(),
+        options: get("--kb-options").unwrap_or_default(),
+        sway: get("--sway").unwrap_or_else(|| "sway".into()),
+    })
 }
 
 /// Prints `PORT TOKEN` once serving, then captures until the window goes away.
