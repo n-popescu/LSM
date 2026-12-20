@@ -56,3 +56,29 @@ jobs:
       - run: cargo build --locked -p wsm-cli -p wsmd -p wsm-core -p wsm-builder
       - run: cargo clippy --locked -p wsm-cli -p wsmd -p wsm-core -p wsm-builder --all-targets -- -D warnings
       - run: cargo test --locked -p wsm-core
+
+  macos-bridge:
+    name: macOS bridge app (build, test on a real Mac)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build WSM Bridge.app (x86_64 + arm64)
+        run: macos/bridge/build.sh "$RUNNER_TEMP/bridge"
+      - name: Test it (window list, native viewer window, keys back to the host)
+        run: macos/bridge/ci-test.sh "$RUNNER_TEMP/bridge/WSM-Bridge.zip"
+      - name: The committed build matches the sources
+        run: |
+          want=$(macos/bridge/source-hash.sh)
+          have=$(cat packaging/macos/WSM-Bridge.source-hash 2>/dev/null || echo none)
+          if [ "$have" != "$want" ]; then
+            echo "::warning::packaging/macos/WSM-Bridge.zip is from sources $have, not $want: commit this run's artifact (packaging/macos)"
+            [ "$have" = none ] || exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wsm-bridge
+          path: |
+            ${{ runner.temp }}/bridge
+            ${{ runner.temp }}/bridge-view.png
+          if-no-files-found: warn
