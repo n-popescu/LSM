@@ -616,7 +616,12 @@ pub fn run(o: Opts) -> Result<()> {
     let (t0, mut tstat, mut last_updates, mut last_commits, mut dumped) = (Instant::now(), Instant::now(), 0u64, 0u64, false);
     loop {
         queue.dispatch_pending(&mut s)?;
-        queue.flush()?;
+        // A full socket (a burst of frames while the compositor is busy) is WouldBlock: what is
+        // left goes out at the next turn, it is no reason to exit.
+        match queue.flush() {
+            Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            r => r?,
+        }
         if let Some(guard) = queue.prepare_read() {
             use rustix::event::{PollFd, PollFlags, poll};
             let ts = rustix::event::Timespec { tv_sec: 0, tv_nsec: 250_000_000 };
@@ -626,7 +631,12 @@ pub fn run(o: Opts) -> Result<()> {
                 let _ = poll(&mut fds, Some(&ts));
                 (fds[0].revents().contains(PollFlags::IN), fds[1].revents().contains(PollFlags::IN))
             };
-            if wl_ready { guard.read()?; } else { drop(guard); }
+            if wl_ready {
+                match guard.read() {
+                    Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    r => { r?; }
+                }
+            } else { drop(guard); }
         }
         let mut b = [0u8; 256];
         while std::io::Read::read(&mut &wake_rx, &mut b).is_ok_and(|n| n > 0) {}

@@ -23,14 +23,33 @@ fn out(cmd: &str, args: &[&str]) -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// GNOME/GTK's setting, which Hyprland setups use for portals and libadwaita apps.
+/// Dark or light on Linux: the desktop portal's `color-scheme` (what apps follow), else GNOME/GTK's
+/// setting through gsettings.
 pub fn host_dark() -> Option<bool> {
-    if let Some(s) = out("gsettings", &["get", "org.gnome.desktop.interface", "color-scheme"]) {
+    if let Some(s) = out("dbus-send", &["--session", "--print-reply=literal", "--reply-timeout=1000", "--dest=org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings.ReadOne", "string:org.freedesktop.appearance", "string:color-scheme"]) {
+        match portal_scheme(&s) { Some(1) => return Some(true), Some(2) => return Some(false), _ => {} }
+    }
+    let gs = |key: &str| {
+        let mut c = Command::new("gsettings");
+        c.args(["get", "org.gnome.desktop.interface", key]).stderr(std::process::Stdio::null());
+        // A DCONF_PROFILE naming a missing file (HyDE sets one) makes dconf read nothing and
+        // answer every key's default ('default', light): read the user's database instead.
+        if std::env::var_os("DCONF_PROFILE").is_some_and(|p| { let p = Path::new(&p); p.is_absolute() && !p.exists() }) { c.env_remove("DCONF_PROFILE"); }
+        let o = c.output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    if let Some(s) = gs("color-scheme") {
         if s.contains("dark") { return Some(true); }
         if s.contains("light") { return Some(false); }
         // 'default': fall back to the GTK theme name.
     }
-    out("gsettings", &["get", "org.gnome.desktop.interface", "gtk-theme"]).map(|t| t.to_lowercase().contains("dark"))
+    gs("gtk-theme").map(|t| t.to_lowercase().contains("dark"))
+}
+
+/// The portal's answer (`variant uint32 1`): 0 no preference, 1 dark, 2 light.
+fn portal_scheme(reply: &str) -> Option<u32> {
+    reply.split_whitespace().last()?.parse().ok()
 }
 
 pub fn host_timezone() -> Option<String> {
@@ -251,6 +270,8 @@ mod tests {
         assert_eq!(zone_of(Path::new("/usr/share/zoneinfo/Europe/Paris")).as_deref(), Some("Europe/Paris"));
         assert_eq!(zone_of(Path::new("../usr/share/zoneinfo/posix/America/New_York")).as_deref(), Some("America/New_York"));
         assert_eq!(zone_of(Path::new("/etc/foo")), None);
+        assert_eq!(portal_scheme("   variant       uint32 1\n"), Some(1));
+        assert_eq!(portal_scheme(""), None);
         assert_eq!(mac_layout("fr", ""), Some("com.apple.keylayout.French-PC"));
         assert_eq!(mac_layout("ch", "fr"), Some("com.apple.keylayout.SwissFrench"));
         assert_eq!(mac_layout("xx", ""), None);
