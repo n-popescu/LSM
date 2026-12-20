@@ -15,5 +15,6 @@ pub mod provider;
 pub mod qmp;
 pub mod reims;
 pub mod seed;
+pub mod smbios;
 pub mod ssh;
 pub mod suspend;

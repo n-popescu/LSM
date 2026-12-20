@@ -212,6 +212,26 @@ impl Manager {
         Ok(())
     }
 
+    /// `wsm identity --new`: a fresh Mac identity (serial, MLB, system UUID) Apple's services
+    /// accept, in a new OpenCore image, from the next cold boot. macOS then sees another Mac:
+    /// Apple Account and iCloud sign in again.
+    pub fn new_identity(&self, name: &str) -> Result<Value> {
+        let l = self.lock(name);
+        let _g = acquire(&l, name, "identity");
+        let (mut m, d) = self.load(name)?;
+        anyhow::ensure!(provider::running_pid(&d).is_none(), "'{name}' is running; `wsm stop --shutdown` it first");
+        anyhow::ensure!(!d.state().exists(), "'{name}' is suspended; `wsm start` then `wsm stop --shutdown` first");
+        let (serial, mlb) = wsm_core::smbios::imac20_1();
+        let id = wsm_core::provider::random_hex(16);
+        info!("identity '{name}': new serial and MLB");
+        m.smbios_serial = serial;
+        m.smbios_mlb = mlb;
+        m.smbios_uuid = format!("{}-{}-{}-{}-{}", &id[0..8], &id[8..12], &id[12..16], &id[16..20], &id[20..32]);
+        self.regen_opencore(&mut m)?;
+        m.save(&d.manifest())?;
+        Ok(json!({"serial": m.smbios_serial}))
+    }
+
     /// `wsm resolution WxH`: the macOS desktop size. VGA profile: the firmware mode, used from the
     /// next cold boot (a suspended VM resumes at its old size until it is shut down).
     pub fn set_resolution(&self, name: &str, res: &str) -> Result<Value> {

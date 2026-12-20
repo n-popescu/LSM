@@ -44,6 +44,7 @@ pub struct Manifest {
 impl Manifest {
     pub fn new(name: &str, base: &str, gpu: bool, ssh_port: u16) -> Self {
         let id = crate::provider::random_hex(16);
+        let (serial, mlb) = crate::smbios::imac20_1();
         Self {
             version: MANIFEST_VERSION,
             name: name.into(),
@@ -56,12 +57,12 @@ impl Manifest {
             kind: String::new(),
             ssh_port,
             mac: format!("52:54:00:{}:{}:{}", &id[0..2], &id[2..4], &id[4..6]),
-            smbios_serial: format!("C02{}", id[6..15].to_uppercase()),
+            smbios_serial: serial,
             smbios_uuid: format!(
                 "{}-{}-{}-{}-{}",
                 &id[0..8], &id[8..12], &id[12..16], &id[16..20], &id[20..32]
             ),
-            smbios_mlb: format!("C02{}", crate::provider::random_hex(8)[..14].to_uppercase()),
+            smbios_mlb: mlb,
             user: "dev".into(),
             idle_minutes: 15,
             oc_image: String::new(),

@@ -217,6 +217,12 @@ enum Cmd {
     /// The macOS desktop size: WxH, or `auto` (fit the focused monitor). Used from the next cold
     /// boot. No argument: show it and what the monitor would want.
     Resolution { size: Option<String> },
+    /// The Mac identity Apple's services see (serial number, board number). `--new` gives a
+    /// stopped instance a fresh valid one, from the next start (Apple Account signs in again).
+    Identity {
+        #[arg(long)]
+        new: bool,
+    },
     /// Disk snapshots of a stopped or suspended instance: save, list, restore, delete
     /// (`wsm snapshot save before-update`, `wsm snapshot restore before-update`)
     Snapshot {
@@ -498,6 +504,7 @@ fn run() -> Result<i32> {
         Cmd::Mode { .. } | Cmd::Session(_) | Cmd::OpenApp { .. } | Cmd::Apps { .. } => bail!("the two-mode desktop session needs Linux with Hyprland"),
         Cmd::Background { mode } => background(mode),
         Cmd::Resolution { size } => resolution(name, size),
+        Cmd::Identity { new } => identity(name, new),
         Cmd::Doctor { fix, json } => doctor::run(fix, json),
         Cmd::Cp { src, dst, recursive } => {
             ensure_running(name, true)?;
@@ -923,6 +930,20 @@ fn resolution(name: &str, size: Option<String>) -> Result<i32> {
     if r["changed"] == false { println!("'{name}' already uses {size}"); }
     else if r["suspended"] == true { println!("'{name}': {size} from the next cold boot (it is suspended: `wsm stop --shutdown` after resuming, then start)"); }
     else { println!("'{name}': {size} from the next start"); }
+    Ok(0)
+}
+
+fn identity(name: &str, new: bool) -> Result<i32> {
+    if !new {
+        let d = wsm_core::paths::InstanceDirs::new(&wsm_core::paths::home()?, name);
+        let m = wsm_core::manifest::Manifest::load(&d.manifest())?;
+        println!("'{name}': serial {}, board {}", m.smbios_serial, m.smbios_mlb);
+        println!("check it at https://checkcoverage.apple.com (\"not valid\" is what you want: a real Mac's serial would clash);");
+        println!("`wsm identity --new` makes another (instance stopped)");
+        return Ok(0);
+    }
+    let r = rpc("identity", name, json!({}))?;
+    println!("'{name}': new identity, serial {}, from the next start", r["serial"].as_str().unwrap_or("?"));
     Ok(0)
 }
 
