@@ -96,8 +96,7 @@ Later the same day, after the owner ran the root steps (`ignore_msrs`, packages,
   kept in `~/.cache/wsm-downloads/wsm-v0.1.0`) in `~/.local/share/wsm/runtime/firmware/`. Intel
   template's `config.plist`: `Kernel > Add` empty, one kernel patch (early serial output),
   `SecureBootModel` Disabled, **`csr-active-config` 0 (SIP fully on)**, ScanPolicy 0x301, boot-args
-  `-v keepsyms=1 serial=3 debug=0x108`. SIP on may block the unsigned reims kexts: check when
-  `opencore::add_kexts` runs for the GPU instance.
+  `-v keepsyms=1 serial=3 debug=0x108`. SIP on does not block the reims kexts: OpenCore injects them.
 - Patched QEMU built (`packaging/arch/qemu-wsm/build.sh`, 11.1.4, all audio drivers built in) in
   `runtime/qemu`; `display = "viewer"` in config.toml (the VM survives logging out).
 - reims-vgpu built with `meson` from a private venv (`~/.cache/wsm/meson-venv`), since the script
@@ -125,6 +124,10 @@ Later the same day, after the owner ran the root steps (`ignore_msrs`, packages,
     drives) with OpenCore's file log off, and the waits stop at once on "BdsDxe: No bootable
     option" or a kernel panic.
   - The serial progress markers do appear on 26.7.4.
+- Base `base-tahoe-26.3-622ab14216c2.qcow2` (the name and manifest `os` still say 26.3: a fixed
+  label in the builder; the system is 26.7.4) built in 16 min. `wsm create --gpu`: 6144 MiB,
+  6 vCPUs, cold boot to SSH 29.6 s, doctor shows macOS 26.7.4, the reims-vgpu kext loaded and
+  Metal 3 (checklist item 2).
 
 Open:
 - The runtime VM (`provider.rs`) still attaches OpenCore writable on SATA (`snapshot=on`, so each
