@@ -1,0 +1,209 @@
+# Handoff: setting WSM up on the real machine, and what to do next
+
+This is for a Claude Code session running on the owner's PC (Arch Linux, Hyprland, Ryzen 7 7800X,
+RTX 4070 Ti Super, 16 GB RAM). Everything so far was written in a cloud container with no KVM, no
+GPU and no Hyprland. The Linux side is unit-tested and CI-tested, and the native macOS app (WSM
+Bridge) is built and tested on a macOS CI runner. **Nothing has run end to end on real hardware
+yet.** The first job is to bring it up and fix what breaks. After that, carry on with the open work
+below.
+
+## Ground rules for this repository
+
+- Work directly on `main`; don't create branches or pull requests unless asked.
+- Commit as the owner (`git config user.name n-popescu`, and their usual email). **No attribution
+  lines**: no `Co-Authored-By:`, no `Claude-Session:`, no "Generated with" footers, in commits or PRs.
+- No model names in commits or code.
+- CI (`.github/workflows/ci.yml`) has four jobs: Linux (build, tests, clippy `-D warnings`, a QEMU
+  smoke boot), Arch `makepkg`, a Windows cross-build (upstream's platform, still supported) and
+  **macOS bridge app** (builds `macos/bridge`, runs `macos/bridge/ci-test.sh` on a real Mac, and
+  fails if `packaging/macos/WSM-Bridge.zip` is stale). Keep all four green.
+- Before pushing: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`.
+  CI's clippy can be newer than yours and catch more.
+- Logs are the main debugging tool: `wsm logs wsm -g session`, `wsm logs coherence`, `wsm logs
+  qemu`, `wsm logs serial`, `wsm doctor`, `wsm report`.
+
+## Map of the code
+
+| Path | What |
+|---|---|
+| `crates/wsm-cli` (`wsm`) | the CLI and the session agent: `session.rs` (two modes, agent, logout guard), `linuxapps.rs` (Linux apps as macOS stand-ins, the host-side app bridge HTTP server on 127.0.0.1, seen by the guest as 10.0.2.2), `macapps.rs` (macOS apps in Linux launchers), `bridge.rs` (installs the WSM Bridge in the guest), `tray.rs`, `shared.rs` (folders), `settings.rs`, `desktop.rs` (gui, clipboard, `linux-window`), `doctor.rs` |
+| `crates/wsmd` | the per-user service: VM lifecycle (start, suspend, pause for GPU instances, shutdown), QMP, SSH pool, idle sweep |
+| `crates/wsm-core` | shared: QEMU argv (`provider.rs`), OpenCore image edits, config, manifest, reims-vgpu (`reims.rs`), Hyprland IPC (`hypr.rs`), SSH |
+| `crates/wsm-coherence` | the Wayland client that shows macOS on Hyprland: VNC framebuffer reader, per-window surfaces (Linux mode) or a layer-shell desktop (macOS mode), the window list watcher (`geom.rs`), the Linux-window exporter (`export.rs`) |
+| `macos/bridge` | **WSM Bridge**, the native macOS app (Swift, one file): `windows` (window list), `view` (a Linux window as a macOS window), `tray` (Linux tray icons in the menu bar), `activate`, `version` |
+| `packaging/arch` | PKGBUILD, the patched-QEMU build (`qemu-wsm`), the reims-vgpu build (`reims/build.sh`) |
+| `docs/` | LINUX.md (install), SESSION.md (the shared session, every feature), HYPRLAND.md (coherence, GPU, performance), ROADMAP.md |
+
+## 1. Setup on the PC
+
+Follow [LINUX.md](LINUX.md), then [SESSION.md](SESSION.md#setup). In short:
+
+```sh
+git clone https://github.com/n-popescu/LSM && cd LSM/packaging/arch && makepkg -si
+sudo pacman -S --needed qemu-ui-gtk wl-clipboard sshfs librsvg desktop-file-utils 7zip vulkan-tools
+sudo usermod -aG kvm "$USER"            # then log out and in
+/usr/share/wsm/qemu-wsm/build.sh        # the patched QEMU (monitor refresh rate instead of ~33 fps)
+wsm doctor                              # fix everything it reports, in order
+```
+
+- **OpenCore templates**: `firmware/opencore-{intel,amd}.img` from the upstream WSM release ZIP go in
+  `~/.local/share/wsm/runtime/firmware/`. The 7800X is AMD, so the AMD image is the one used. I
+  couldn't inspect that image from the cloud (no network access to the release): check its
+  `config.plist` (`Kernel > Add`, the AMD patches, `SecureBootModel`, `csr-active-config`) when the
+  GPU kexts are added, see below.
+- **Base image**: `wsm base build --iso <macOS Tahoe installer ISO>` (1–2 h, unattended). The owner
+  provides the installer; nothing Apple is bundled. **For the GPU, macOS must be 26.4 or later.**
+  Either build the base from a 26.4+ installer, or update inside the guest.
+- **Instance**: `wsm create` (software rendering), or `wsm create -n gpu --gpu` for reims-vgpu
+  (needs `/usr/share/wsm/reims/build.sh` first, plus Linux 7.2+, `/dev/udmabuf` and NVIDIA
+  `vm.max_map_count`: `wsm doctor` prints the exact commands).
+- **Hyprland**: add to `~/.config/hypr/hyprland.conf`:
+
+  ```ini
+  exec-once = wsm session agent
+  windowrulev2 = float, class:^(wsm\.macos\.)
+  windowrulev2 = noborder, class:^(wsm\.macos\.)
+  bind = SUPER SHIFT, E, exec, wsm session exit
+  ```
+
+  Optionally, `[session] instance = "gpu"` in `~/.config/wsm/config.toml` to use the GPU instance for
+  the session. `wsm mode` (Super+Ctrl+M) switches modes.
+- `systemctl --user enable --now wsmd` and, if wanted, `wsm background always`.
+
+## 2. Bring-up checklist (never run on real hardware)
+
+Work through these in order, and fix what breaks. For each one, the log that tells you why:
+
+1. **Plain boot**: `wsm create && wsm` gives a shell. `wsm logs serial`, `wsm logs qemu`.
+2. **GPU instance**: reims-vgpu boots, `wsm doctor` shows macOS ≥ 26.4 and the reims kexts loaded,
+   Metal present. Things to watch:
+   - the kext entries `opencore::add_kexts` writes (their order, `MinKernel`/`MaxKernel`);
+   - the AMD OpenCore template's security settings, which may block unsigned kexts;
+   - first-boot shader compiles (expect minutes) and NVIDIA's 14–24 s per-boot recompiles;
+   - `prealloc` of all guest RAM on 16 GB.
+3. **Suspend/pause**: `wsm stop` pauses a GPU instance (QMP `stop`). `wsm start` resumes in under a
+   second. `wsm stop --shutdown` shuts down through loginwindow and the apps reopen at the next
+   boot. Also check pause across host sleep.
+4. **Coherence, Linux mode**: macOS windows as Hyprland windows. The window list should come from
+   `wsmbridge windows` (`wsm logs coherence`; `ps` in the guest shows `wsmbridge windows`). Check
+   that titles appear. CGWindowList returns other apps' titles only with Screen Recording permission;
+   the bridge has none yet. If titles are empty, grant it to `WSM Bridge.app` once (System Settings
+   > Privacy & Security > Screen & System Audio Recording), or live with app names.
+5. **macOS mode**: the desktop on the bottom layer. Linux windows float over it. The toggle keeps
+   everything open. A Discord call survives switching both ways. `wsm session exit` asks before
+   closing Linux apps.
+6. **Shared session features** (SESSION.md, each in `wsm logs wsm -g session`):
+   - stand-in apps in the Dock and Launchpad;
+   - Open With in both directions;
+   - clipboard (text, images, files);
+   - sound through suspend and resume;
+   - shared folders (`~/Linux` in macOS);
+   - settings sync (dark mode, wallpaper, input source);
+   - notification banners;
+   - one login: macOS logs itself in.
+
+   The macOS-side scripts (osacompile, PlistBuddy, JXA, sfltool) have only been syntax-checked.
+7. **WSM Bridge**:
+   - installed at `~/Applications/WSM Bridge.app` at session start (`wsm doctor` row "WSM Bridge");
+   - `wsm linux-window kitty` opens a native macOS window: typing works, and resize and close reach
+     Hyprland;
+   - the Linux tray icons (Steam, Discord) are menu bar items with their own icons, and their menus
+     work. This needs Waybar's tray, or any StatusNotifierWatcher.
+8. **Performance**: frame rate of coherence windows with the patched QEMU (should follow the
+   monitor), CPU use of wsm-coherence and of the guest at idle, input latency. HYPRLAND.md
+   "Performance notes" lists the knobs.
+
+## 3. Iterating on the WSM Bridge
+
+The app is `macos/bridge/main.swift` (+ `Info.plist`, `build.sh`). The committed build
+`packaging/macos/WSM-Bridge.zip` is embedded in `wsm` with `include_bytes!`. `WSM-Bridge.source-hash`
+says which sources it came from.
+
+- **Through CI**: edit, push, then run `macos/bridge/fetch-ci-build.sh`. It waits for the job, puts
+  CI's build into `packaging/macos`, and you commit those two files. The first push fails the
+  freshness check on purpose. The second one is green.
+- **Inside the VM, much faster**: `xcode-select --install` in the guest (Command Line Tools have
+  swiftc), then `wsm cp -r macos :/tmp/wsm-macos && wsm exec /tmp/wsm-macos/bridge/build.sh /tmp/out`
+  (the script finds its sources next to itself). Or keep the repo on a shared folder (`~/Linux/...`
+  in the guest) and build there. Unzip `/tmp/out/WSM-Bridge.zip` and run the binary in the GUI
+  session (`sudo launchctl asuser $(id -u) ".../wsmbridge" tray`), or copy the zip to
+  `packaging/macos/` and let `wsm` install it. A zip built in the
+  guest has the same source hash, so it can be committed too. Still let CI run `ci-test.sh`.
+- `wsm` reinstalls the bridge in the guest whenever the embedded version differs (`bridge::ensure`).
+
+## 4. Open work, in priority order
+
+### A. Make Linux windows fully native in macOS mode (the big one)
+
+Today in macOS mode, Linux windows are Hyprland windows floating over the macOS desktop: full GPU
+speed, games included. But macOS doesn't know about them. They're always above every macOS window,
+and they're absent from Mission Control and Exposé. Cmd-Tab works through the Dock stand-ins.
+
+The plan:
+
+- A `wsmbridge proxies` subcommand reads JSON lines on stdin from the session agent
+  (`{op:set,id,title,app,x,y,w,h}` / `{op:remove,id}`, in guest points). For each Linux window it
+  keeps a borderless, transparent NSWindow at the same place, owned by the matching stand-in (or the
+  bridge), and reports back on stdout: the user activated it (Mission Control, Cmd-`, a click on an
+  exposed part), and "now covered by macOS window W / uncovered" from CGWindowList z-order.
+- The agent streams the Linux windows' geometry from Hyprland events (`movewindowv2`, `resizewindow`,
+  plus `hyprctl clients` for the first sync) in macOS mode only, scaled to guest coordinates (the
+  desktop is scaled to the monitor by wsm-coherence; it knows the factor).
+- **Z-order**: when a macOS window is above a Linux window's proxy and overlaps it, the Linux window
+  must look covered. Hyprland can't put a client under a layer-shell surface, so: either cut the
+  covered area out of the Linux window (Hyprland has no per-window clip, so no); or hide the Linux
+  window (`movetoworkspacesilent special:wsm-hidden`) and paint it inside the proxy from a capture.
+  This is `wsm-coherence --export` (hyprland-toplevel-export, works on hidden windows) feeding the
+  proxy the way `view` is fed. When it comes back to the front, show the real window again. Games
+  then run natively whenever they're in front, which is when it matters.
+- Mission Control thumbnails come for free once the proxy paints the capture.
+- Test the bridge half in CI (`ci-test.sh`, a fake agent on stdin). The Hyprland half needs the real
+  session.
+
+### B. Linux mode: render occluded macOS windows
+
+Linux mode crops each macOS window out of the single VNC framebuffer, so where macOS windows overlap,
+the covered parts can't be shown (coherence masks them). Per-window capture fixes that:
+ScreenCaptureKit (`SCStream` with `SCContentFilter(desktopIndependentWindow:)`) in the bridge,
+encoded and sent to the host. Cost: encoding on a GPU-less guest is CPU-heavy; VideoToolbox's
+H.264/HEVC encoder only helps with reims-vgpu (check whether it exposes a media engine; likely not).
+A cheaper start: only for windows that are actually occluded, with JPEG at 30 fps. Needs Screen
+Recording permission (see 2.4).
+
+### C. GPU frames without the read-back
+
+With reims-vgpu, every frame is rendered on the GPU, read back into QEMU's console surface and read
+again over VNC. Present directly instead: dma-buf export from the device (reims-vgpu's Vulkan
+images) into wsm-coherence as `zwp_linux_dmabuf_v1` buffers. This needs reims-vgpu-side work (a
+socket that hands out dma-buf fds per scanout); look at how its own window presents, then talk to
+upstream.
+
+### D. Smaller items
+
+- Mouse input for `wsm linux-window` views: Hyprland has no per-window pointer injection. Options: a
+  virtual pointer (`zwlr_virtual_pointer_v1`) that warps the real cursor briefly (disruptive), or a
+  nested approach. Keyboard works today.
+- Tray: checkmark and radio entries (dbusmenu `toggle-type`/`toggle-state`), icons in menus, D-Bus
+  signals (`NewIcon`, `LayoutUpdated`) instead of the bridge's 2 s polling.
+- Move the clipboard watcher from JXA (`desktop.rs` `GUEST_WATCH`) to the bridge (`wsmbridge clip`,
+  same line protocol). It costs less CPU, and images and files get handled natively.
+- macOS notifications as Linux notifications (`notify-send`) instead of banner windows. Reading
+  other apps' notifications needs the usernoted database (Full Disk Access) or Accessibility; a
+  bridge subcommand with `AXObserver` on NotificationCenter's windows may be the least invasive.
+- Linux app menus in the macOS menu bar (dbusmenu "global menu" through the stand-in).
+- Drag and drop between macOS windows and Linux windows.
+- Live desktop resize without a cold boot. reims-vgpu has a `resolution` property and maybe runtime
+  modes. The plain VGA path doesn't.
+- `geom.rs` still runs the JXA watcher until the bridge is installed (the agent restarts coherence
+  after the first install). Once the bridge is proven, the JXA fallback could go.
+- Windows support: upstream's platform. The owner said it can be dropped if it gets in the way. So
+  far it costs only a cross-check in CI.
+
+## 5. Known limits to explain to the owner, not bugs
+
+- **No NVIDIA driver for macOS can exist.** Metal comes from reims-vgpu translating it to Vulkan on
+  the host.
+- **GPU instances can't be saved to disk.** They pause in memory instead.
+- **Logging out of Hyprland closes Linux apps** (they're Wayland clients). Switching modes never
+  does.
+- **Tahoe 26.x is the last Intel macOS.** The base can't go further.
