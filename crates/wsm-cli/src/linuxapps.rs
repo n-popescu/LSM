@@ -1,6 +1,6 @@
 //! Linux applications inside macOS: a stand-in app per Linux application in `~/Applications/Linux`
 //! of the guest (so they are in the Dock, Spotlight, Launchpad/Apps and Cmd-Tab), and the loopback
-//! bridge those stand-ins call.
+//! bridge those stand-ins call. The other direction (macOS apps in Linux launchers) is `macapps`.
 //!
 //! Each stand-in is a stay-open AppleScript applet (`osacompile -s`) with the Linux app's name and
 //! icon. Opening it asks the host to launch or raise the Linux app; clicking it in the Dock or
@@ -348,6 +348,22 @@ fi
 "#.into()
 }
 
+/// Linux apps named like a macOS app (Firefox on both) become "Firefox (Linux)" in macOS.
+pub fn with_clash_names(mut apps: Vec<App>, mac: &[crate::macapps::MacApp]) -> Vec<App> {
+    let mac: HashSet<String> = mac.iter().map(|m| m.name.to_lowercase()).collect();
+    for a in &mut apps { if mac.contains(&a.name.to_lowercase()) { a.name = format!("{} (Linux)", a.name); } }
+    apps
+}
+
+/// Spotlight (and Tahoe's Apps view, which searches through it) finds the stand-ins only on an
+/// indexed volume: turn indexing on for the system volume if `wsm tune` (before 0.2) turned it off,
+/// and index the stand-ins now rather than whenever Spotlight gets to them.
+pub fn spotlight_script() -> String {
+    r#"if sudo -n true 2>/dev/null && mdutil -s / 2>/dev/null | grep -q 'disabled'; then sudo -n mdutil -i on / >/dev/null 2>&1; fi
+mdimport "$HOME/Applications/Linux" >/dev/null 2>&1 || true
+"#.into()
+}
+
 /// Run `open` in the logged-in user's GUI session (SSH sessions are outside it).
 pub fn gui_open(args: &str) -> String {
     format!("if sudo -n true 2>/dev/null; then sudo -n launchctl asuser \"$(id -u)\" /usr/bin/open {args}; else /usr/bin/open {args}; fi")
@@ -452,6 +468,7 @@ mod tests {
         let apps = [adhoc("steam_app_1", "Game: \"Quotes\" & 'more' $(x)"), parse_desktop("firefox", FIREFOX, "").unwrap()];
         let mut all: String = apps.iter().map(build_script).collect();
         all.push_str(&dock_folder_script());
+        all.push_str(&spotlight_script());
         all.push_str(&gui_open(&format!("-g -a {}", sq("x y"))));
         let st = std::process::Command::new("sh").args(["-n", "-c", &all]).status().unwrap();
         assert!(st.success(), "sh -n failed for:\n{all}");

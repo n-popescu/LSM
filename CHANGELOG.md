@@ -29,6 +29,9 @@
   Linux windows floating on top at native speed); Super+Ctrl+M toggles.
 - Linux applications in macOS: stand-in apps in `~/Applications/Linux` and a Dock folder; they launch,
   raise and close the Linux apps through a loopback bridge, and show running Linux apps in the Dock.
+- One app list for both systems: every macOS app gets a desktop entry with its icon (Linux launchers,
+  Waybar taskbar icons via `StartupWMClass`), opened with `wsm open-app`; Linux apps are in Spotlight
+  and Launchpad/Apps. `wsm apps` refreshes both. `wsm tune` no longer turns Spotlight indexing off.
 - "macOS (wsm)" login session (`wsm session start`), `wsm session exit`, launcher key for macOS's Apps.
 - `~/.config/wsm/config.toml`: display backend, background mode, session settings.
 - `display = auto` uses the viewer (VM independent of the compositor) with the patched QEMU;

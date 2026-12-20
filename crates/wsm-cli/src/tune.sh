@@ -19,8 +19,8 @@ defaults write com.apple.finder DisableAllAnimations -bool true
 defaults -currentHost write com.apple.screensaver idleTime -int 0
 if sudo -n true 2>/dev/null; then
   sudo -n pmset -a displaysleep 0 sleep 0 >/dev/null 2>&1
-  # Spotlight indexing is the largest background CPU user in a fresh VM.
-  sudo -n mdutil -a -i off >/dev/null 2>&1
 fi
+# Spotlight indexing stays on: it is how Spotlight and Launchpad/Apps find apps, the Linux ones
+# (~/Applications/Linux) included. It costs CPU mostly once, right after the first boot.
 killall Dock Finder SystemUIServer 2>/dev/null
-echo "tuned: transparency/motion/animations off, no display sleep, Spotlight indexing off"
+echo "tuned: transparency/motion/animations off, no display sleep, Spotlight kept for app search"

@@ -14,6 +14,7 @@
 //! needed). `wsm session start` is a display-manager session: Hyprland that starts in macOS mode and
 //! suspends the VM when you log out.
 use crate::linuxapps::{self, App};
+use crate::macapps;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::collections::HashMap;
@@ -67,8 +68,16 @@ fn ask(cmd: &str) -> Result<String> {
 /// `wsm mode [macos|linux|toggle|status]`.
 pub fn mode(name: &str, what: &str) -> Result<i32> {
     anyhow::ensure!(hypr::available(), "needs a Hyprland session (hyprctl and HYPRLAND_INSTANCE_SIGNATURE)");
+    if what == "status" && ask("status").is_err() { println!("no session agent (wsm mode macos|linux starts one)"); return Ok(0); }
+    println!("{}", mode_quiet(name, what)?);
+    Ok(0)
+}
+
+/// `mode` without printing; starts the agent (in the asked mode) when there is none. `status` with
+/// no agent is an error.
+pub fn mode_quiet(name: &str, what: &str) -> Result<String> {
     if ask("status").is_err() {
-        if what == "status" { println!("no session agent (wsm mode macos|linux starts one)"); return Ok(0); }
+        anyhow::ensure!(what != "status", "no session agent");
         let start = match what { "toggle" => "macos", m => m };
         spawn_agent(name, start)?;
         let t = Instant::now();
@@ -76,13 +85,11 @@ pub fn mode(name: &str, what: &str) -> Result<i32> {
             anyhow::ensure!(t.elapsed() < Duration::from_secs(20), "the session agent did not start (wsm logs wsm)");
             std::thread::sleep(Duration::from_millis(100));
         }
-        println!("{}", ask("status")?);
-        return Ok(0);
+        return ask("status");
     }
     let r = ask(&if what == "status" { "status".to_string() } else { format!("mode {what}") })?;
     if let Some(e) = r.strip_prefix("error: ") { bail!("{e}"); }
-    println!("{r}");
-    Ok(0)
+    Ok(r)
 }
 
 fn spawn_agent(name: &str, mode: &str) -> Result<()> {
@@ -338,9 +345,16 @@ impl Agent {
                     let script = format!("mkdir -p ~/.wsm && umask 077 && printf '%s %s\\n' {port} {} > ~/.wsm/bridge", linuxapps::sq(&token));
                     if let Err(e) = wsm_core::ssh::exec(&t, &[script]) { log::warn!("session: writing ~/.wsm/bridge: {e:#}"); }
                     if !self.cfg.dock_apps { continue; }
-                    let apps = self.catalog.lock().unwrap().clone();
+                    // macOS apps -> Linux launchers, then Linux apps -> macOS (named apart where they clash).
+                    let linux_names: std::collections::HashSet<String> = self.catalog.lock().unwrap().iter().map(|a| a.name.to_lowercase()).collect();
+                    let mac = macapps::sync(&t, &self.name, &linux_names).unwrap_or_else(|e| { log::warn!("session: macOS apps for the Linux launcher: {e:#}"); Vec::new() });
+                    let apps = {
+                        let mut c = self.catalog.lock().unwrap();
+                        *c = linuxapps::with_clash_names(std::mem::take(&mut *c), &mac);
+                        c.clone()
+                    };
                     if let Err(e) = linuxapps::sync(&t, &apps) { log::warn!("session: syncing Linux apps into macOS: {e:#}"); }
-                    let _ = wsm_core::ssh::exec(&t, &[linuxapps::dock_folder_script()]);
+                    let _ = wsm_core::ssh::exec(&t, &[format!("{}{}", linuxapps::dock_folder_script(), linuxapps::spotlight_script())]);
                     // Apps that already have windows get their stand-in running.
                     let running: Vec<String> = { let w = self.windows.lock().unwrap(); let mut v: Vec<String> = w.values().map(|w| w.app.clone()).collect(); v.dedup(); v };
                     for id in running {

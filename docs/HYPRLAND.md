@@ -25,7 +25,7 @@ Defaults on Linux:
 - **vCPUs** = physical cores minus 2 (6 on an 8-core Ryzen 7 7800X3D), each pinned to its own core;
   QEMU's own threads get the other two. `--vcpus` overrides (pinning is skipped when no core is left).
 - **macOS UI tuning**: the first `wsm gui start` runs `wsm tune` once (transparency, motion and
-  window animations off, no display sleep, Spotlight indexing off). `wsm tune --undo` reverts it.
+  window animations off, no display sleep; Spotlight stays on so app search works). `wsm tune --undo` reverts it.
 
 ## How it works
 

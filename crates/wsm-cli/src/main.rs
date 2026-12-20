@@ -7,6 +7,8 @@ mod doctor;
 mod jobs;
 #[cfg(unix)]
 mod linuxapps;
+#[cfg(unix)]
+mod macapps;
 mod logs;
 #[cfg(unix)]
 mod session;
@@ -107,7 +109,7 @@ enum Cmd {
         stop: bool,
     },
     /// Speed up a software-rendered desktop: transparency, motion and animations off, no display
-    /// sleep, Spotlight indexing off (applied automatically by the first `wsm gui start`); --undo reverts
+    /// sleep (applied automatically by the first `wsm gui start`); --undo reverts
     Tune {
         #[arg(long)]
         undo: bool,
@@ -181,6 +183,15 @@ enum Cmd {
     /// entry), exit (log out safely), launcher (macOS app launcher)
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Open a macOS app by name, bundle id or path (what the macOS entries in Linux launchers run)
+    OpenApp { app: String },
+    /// The shared app list: macOS apps in Linux launchers (rofi, wofi, fuzzel, menus) and Linux apps
+    /// in macOS (Dock folder, Launchpad/Apps, Spotlight). `sync` refreshes both (the session agent
+    /// does it when it starts); `list` shows the macOS apps Linux knows about.
+    Apps {
+        #[arg(default_value = "sync", value_parser = ["sync", "list"])]
+        action: String,
+    },
     /// Whether the VM runs in the background: always (resumed at login, never idle-suspended),
     /// on-demand (starts when used, suspends when idle; the default) or off (suspends as soon as
     /// nothing uses it). No argument: show the setting.
@@ -456,8 +467,12 @@ fn run() -> Result<i32> {
                 SessionCmd::Launcher => session::launcher(),
             }
         }
+        #[cfg(unix)]
+        Cmd::OpenApp { app } => macapps::open(&session::instance(name), &app),
+        #[cfg(unix)]
+        Cmd::Apps { action } => macapps::command(&session::instance(name), &action),
         #[cfg(not(unix))]
-        Cmd::Mode { .. } | Cmd::Session(_) => bail!("the two-mode desktop session needs Linux with Hyprland"),
+        Cmd::Mode { .. } | Cmd::Session(_) | Cmd::OpenApp { .. } | Cmd::Apps { .. } => bail!("the two-mode desktop session needs Linux with Hyprland"),
         Cmd::Background { mode } => background(mode),
         Cmd::Doctor { fix, json } => doctor::run(fix, json),
         Cmd::Cp { src, dst, recursive } => {

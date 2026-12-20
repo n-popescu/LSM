@@ -8,7 +8,8 @@ One Hyprland session, two ways to use it, one key to switch:
 | The other system's apps | each macOS window is its own Hyprland window | each Linux window floats on the macOS desktop |
 | Super key | your Hyprland binds | Command, for macOS (your binds are off) |
 | App launcher | yours | the launcher key opens macOS's Apps/Launchpad |
-| Linux apps | as usual | also in the macOS Dock, the "Linux" Dock folder, Cmd-Tab |
+| App launchers | yours lists macOS apps too | Spotlight, Launchpad/Apps list Linux apps too |
+| Taskbar / Dock | Waybar shows macOS windows with their icons | the Dock shows running Linux apps |
 
 ```sh
 wsm mode            # toggle (also: wsm mode macos / linux / status)
@@ -76,6 +77,31 @@ The stand-ins are built once with `osacompile` (a minute or so for a hundred app
 after the first switch) and rebuilt only when an app's name or icon changes. Uninstalled apps lose
 theirs.
 
+## One app list for both systems
+
+Whichever mode you are in, the launcher you are looking at lists the apps of both systems:
+
+- **In Linux**, every macOS app (in `/Applications`, `/System/Applications`, their `Utilities` and
+  `~/Applications`) has a desktop entry, `~/.local/share/applications/wsm-macos-<bundle id>.desktop`,
+  with its real icon. Rofi, wofi, fuzzel, tofi, anyrun, walker, nwg-drawer and desktop menus pick them
+  up like any app. Choosing one runs `wsm open-app`, which resumes the VM if needed and opens the app.
+  In Linux mode its windows become Hyprland windows whose class matches the entry
+  (`wsm.macos.<app>`), so Waybar's taskbar, `hyprctl clients` and window switchers show the macOS app's
+  name and icon.
+- **In macOS**, every Linux app has a stand-in in `~/Applications/Linux`, so Spotlight (Cmd+Space),
+  Launchpad / the Apps view, Finder and the Dock's "Linux" folder all find it.
+- When both systems have an app of the same name, they are told apart: "Firefox (macOS)" in Linux,
+  "Firefox (Linux)" in macOS.
+
+Both lists are refreshed each time the session agent starts (in the background, only what changed),
+or on demand:
+
+```sh
+wsm apps            # refresh both directions now
+wsm apps list       # the macOS apps your Linux launchers see
+wsm open-app Safari # by name, bundle id (com.apple.Safari) or path
+```
+
 ## Settings
 
 `~/.config/wsm/config.toml` (every key optional):
@@ -121,9 +147,8 @@ in use, so it is never idle-suspended in any mode.
 - **Tray icons** (Waybar's tray, StatusNotifierItem) are not mirrored into the macOS menu bar.
 - **Stacking**: Linux windows are always above the macOS desktop and its windows. A macOS window
   cannot be placed in front of a Linux window. Move the Linux window, or switch with Cmd-Tab.
-- **Spotlight and the Apps view**: `wsm tune` turns Spotlight indexing off for speed, so the
-  stand-ins are found through the Dock's "Linux" folder and Finder rather than Spotlight. Turn it
-  back on with `wsm tune --undo` if you prefer Spotlight.
+- **Spotlight** needs indexing, which costs CPU for a while after the first boot (older versions of
+  `wsm tune` turned it off; the session turns it back on for the system volume).
 - **Quitting a stand-in closes the app**, including when macOS shuts down or logs out.
 - The launcher key opens `Apps` (macOS Tahoe) or `Launchpad` and gives macOS the keyboard.
 
@@ -134,6 +159,8 @@ in use, so it is never idle-suspended in any mode.
 | `wsm mode` hangs or fails | `wsm logs wsm -g session`; `wsm doctor` (Desktop) |
 | Desktop black or frozen | `wsm logs coherence`; is the VM running (`wsm status`)? |
 | Dock has no Linux apps | `wsm logs wsm -g "linux apps"` (SSH must work: `wsm exec true`) |
+| Launcher has no macOS apps | `wsm apps`, then `wsm logs wsm -g "mac apps"` |
+| Spotlight misses Linux apps | `mdutil -s /` in macOS: indexing must be enabled |
 | Stand-in does nothing | in macOS: `cat ~/.wsm/bridge`, then `curl http://10.0.2.2:PORT/TOKEN/alive/firefox` |
 | Super shortcuts go to Hyprland in macOS mode | another `submap` in your config? `hyprctl submap` |
 | VM gone after logging out | display is GTK: set `display = "viewer"` or use `wsm session exit` |
