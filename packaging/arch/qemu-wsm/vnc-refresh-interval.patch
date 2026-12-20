@@ -1,8 +1,8 @@
 diff --git a/ui/vnc.c b/ui/vnc.c
-index 68ca4a6..1577bb9 100644
+index 10acb3e..335387b 100644
 --- a/ui/vnc.c
 +++ b/ui/vnc.c
-@@ -56,9 +56,37 @@
+@@ -58,9 +58,38 @@
  #include "io/dns-resolver.h"
  #include "monitor/monitor.h"
  
@@ -15,6 +15,7 @@ index 68ca4a6..1577bb9 100644
 + */
 +static int vnc_refresh_base_ms;
 +static int vnc_refresh_max_ms;
++static int vnc_refresh_idle_ms; /* time since the last tick with something new */
 +
 +static void vnc_refresh_init_intervals(void)
 +{
@@ -42,7 +43,7 @@ index 68ca4a6..1577bb9 100644
  static const struct timeval VNC_REFRESH_STATS = { 0, 500000 };
  static const struct timeval VNC_REFRESH_LOSSY = { 2, 0 };
  
-@@ -3276,7 +3304,8 @@ static void vnc_refresh(DisplayChangeListener *dcl)
+@@ -3294,9 +3323,20 @@ static void vnc_refresh(DisplayChangeListener *dcl)
  
      if (has_dirty && rects) {
          vd->dcl.update_interval /= 2;
@@ -51,4 +52,16 @@ index 68ca4a6..1577bb9 100644
 +            vd->dcl.update_interval < VNC_REFRESH_INTERVAL_BASE) {
              vd->dcl.update_interval = VNC_REFRESH_INTERVAL_BASE;
          }
++        vnc_refresh_idle_ms = 0;
++    } else if (vnc_refresh_max_ms != GUI_REFRESH_INTERVAL_IDLE &&
++               (vnc_refresh_idle_ms += vd->dcl.update_interval) < 100) {
++        /*
++         * A device that reads its frame asynchronously (a GPU's read-back)
++         * shows nothing new at the tick that asked for it: backing off then
++         * left each frame waiting a whole step (~55 ms, ~17 fps) after its
++         * read ended. Keep the fast rate for 100 ms of nothing new first.
++         */
++        vd->dcl.update_interval = VNC_REFRESH_INTERVAL_BASE;
      } else {
+         vd->dcl.update_interval += VNC_REFRESH_INTERVAL_INC;
+         if (vd->dcl.update_interval > VNC_REFRESH_INTERVAL_MAX) {

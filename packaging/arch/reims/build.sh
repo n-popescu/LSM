@@ -13,6 +13,7 @@
 #   packaging/arch/reims/build.sh              build the pinned commit and install
 #   REIMS_REV=<commit> .../build.sh            another commit (untested with wsm)
 #   REIMS_SRC=~/src/reims-vgpu .../build.sh    use an existing checkout as is
+#   WSM_BUILD_JOBS=4 .../build.sh               fewer parallel jobs (the VM running beside it needs the RAM)
 #   .../build.sh --uninstall                   remove it (GPU instances can't start without it)
 #
 # Then: wsm create -n gpu --gpu   (wsm doctor checks the host first)
@@ -97,7 +98,7 @@ fi
 say "building reims-vgpu $commit (the Vulkan library, then QEMU; 10-30 minutes the first time)"
 # QEMU_CONFIGURE reaches QEMU's configure (the Makefile adds --target-list and --enable-reims-vgpu).
 # Every audio backend wsm can pick, GTK off (the device's frames reach wsm over VNC), our prefix.
-make -C "$src" qemu -j"$(nproc)" \
+make -C "$src" qemu -j"${WSM_BUILD_JOBS:-$(nproc)}" \
     QEMU_CONFIGURE="--prefix=$dest --enable-kvm --enable-slirp --enable-vnc --disable-sdl --disable-gtk --disable-docs"
 build=$src/build/qemu
 [[ -x $build/qemu-system-x86_64 ]] || die "the build produced no $build/qemu-system-x86_64"
