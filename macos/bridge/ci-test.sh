@@ -52,6 +52,8 @@ grep -q "selftest ok" "$work/apps.log" || { echo "no frames shown"; exit 1; }
 python3 -c "import json,sys; w=json.load(open(sys.argv[1])); m=[x for x in w if x['title']=='CI contained']; print(m); assert m and m[0]['w']>=320, 'contained window missing or wrong size'" "$work/w4.json"
 grep -q "key 7 30 1" "$work/apps-in.log" && grep -q "key 7 30 0" "$work/apps-in.log" || { echo "the A key did not reach the app host as evdev 30"; exit 1; }
 grep -q "^focus" "$work/apps-in.log" || { echo "no focus sent"; exit 1; }
+grep -q "formats=5" "$work/apps-in.log" && grep -q "delta frame" "$work/apps-in.log" || { echo "the bridge did not take lossless deltas"; exit 1; }
+grep -q "could not read" "$work/apps.log" && { echo "a delta frame the bridge could not read"; exit 1; }
 
 echo "== proxies"
 # A Linux window's stand-in: placed where the agent says, then moved, resized, minimised, restored

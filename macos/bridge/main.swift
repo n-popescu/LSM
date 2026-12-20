@@ -39,6 +39,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import Compression
 import ImageIO
 
 let bridgeVersion = (Bundle.main.object(forInfoDictionaryKey: "WSMSourceHash") as? String) ?? "dev"
@@ -941,7 +942,9 @@ final class Apps: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let fd = HTTP(host: host, port: port, prefix: "/").connect() {
                 out.sync { self.fd = fd }
                 var hello = Wire()
-                hello.u8(64); hello.str(token); hello.u8(1); hello.u8(85)
+                // JPEG (bit 0) for older app hosts; lossless deltas (bit 2) where it has them.
+                hello.u8(64); hello.str(token); hello.u8(1 | 4); hello.u8(85)
+                pictures = [:]
                 send(hello)
                 log("apps: connected to \(host):\(port)")
                 read(fd)
@@ -957,6 +960,50 @@ final class Apps: NSObject, NSApplicationDelegate, NSWindowDelegate {
             pause = Date().timeIntervalSince(started) > 30 ? 1 : min(pause * 2, 15)
             Thread.sleep(forTimeInterval: pause)
         }
+    }
+
+    /// Each window's picture so far (BGRX), for lossless deltas; only the reading thread uses it.
+    var pictures: [UInt32: (w: Int, h: Int, px: Data)] = [:]
+
+    /// Applies a delta frame (count, then rectangles x, y, w, h, length, raw LZ4 of the BGRX rows)
+    /// to the window's picture, and returns the picture as an image.
+    func applyDelta(_ id: UInt32, _ w: Int, _ h: Int, _ d: Data) -> CGImage? {
+        guard w > 0, h > 0, w <= 16384, h <= 16384 else { return nil }
+        var pic: (w: Int, h: Int, px: Data) = pictures[id] ?? (w: w, h: h, px: Data(count: w * h * 4))
+        if pic.w != w || pic.h != h { pic = (w: w, h: h, px: Data(count: w * h * 4)) }
+        var r = WireReader(d)
+        guard let count = r.u32() else { return nil }
+        var rows = Data()
+        for _ in 0..<count {
+            guard let x = r.u32().map(Int.init), let y = r.u32().map(Int.init), let rw = r.u32().map(Int.init),
+                  let rh = r.u32().map(Int.init), let n = r.u32().map(Int.init),
+                  x + rw <= w, y + rh <= h, r.d.endIndex - r.at >= n else { return nil }
+            let want = rw * rh * 4
+            if rows.count < want { rows = Data(count: want) }
+            let got = rows.withUnsafeMutableBytes { dst in
+                r.d.withUnsafeBytes { src in
+                    compression_decode_buffer(dst.bindMemory(to: UInt8.self).baseAddress!, want,
+                                              src.bindMemory(to: UInt8.self).baseAddress! + (r.at - r.d.startIndex), n,
+                                              nil, COMPRESSION_LZ4_RAW)
+                }
+            }
+            guard got == want else { return nil }
+            r.at += n
+            pic.px.withUnsafeMutableBytes { dst in
+                rows.withUnsafeBytes { src in
+                    for i in 0..<rh {
+                        memcpy(dst.baseAddress! + ((y + i) * w + x) * 4, src.baseAddress! + i * rw * 4, rw * 4)
+                    }
+                }
+            }
+        }
+        pictures[id] = pic
+        // The image keeps its own copy: the next delta changes the picture under it otherwise.
+        guard let provider = CGDataProvider(data: Data(pic.px) as CFData) else { return nil }
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                       space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
     func readFull(_ fd: Int32, _ n: Int) -> Data? {
@@ -981,10 +1028,18 @@ final class Apps: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let id = r.u32(), let w = r.u32(), let h = r.u32(), let title = r.str(), let appId = r.str() else { return }
                 DispatchQueue.main.async { self.window(id, Int(w), Int(h), title, appId) }
             case 2:  // FRAME
-                guard let id = r.u32(), r.u32() != nil, r.u32() != nil, let fmt = r.u8(), fmt == 1 else { continue }
-                let jpeg = r.rest
-                guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
-                      let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { continue }
+                guard let id = r.u32(), let fw = r.u32(), let fh = r.u32(), let fmt = r.u8() else { continue }
+                let img: CGImage
+                if fmt == 4, let i = applyDelta(id, Int(fw), Int(fh), r.rest) {
+                    img = i
+                } else if fmt == 1, let src = CGImageSourceCreateWithData(r.rest as CFData, nil),
+                          let i = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                    img = i
+                } else {
+                    log("apps: a frame of window \(id) it could not read (format \(fmt))")
+                    DispatchQueue.main.async { self.next(id) }
+                    continue
+                }
                 DispatchQueue.main.async {
                     guard let v = self.views[id] else { return }
                     v.show(img)
@@ -995,6 +1050,7 @@ final class Apps: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             case 3:  // GONE
                 guard let id = r.u32() else { return }
+                pictures[id] = nil
                 DispatchQueue.main.async {
                     if let w = self.windows.removeValue(forKey: id) { w.delegate = nil; w.close() }
                     self.views[id] = nil

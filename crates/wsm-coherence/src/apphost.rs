@@ -623,10 +623,20 @@ fn serve_client<S: Read + Write + Send + 'static>(hub: Arc<Hub>, mut s: S, write
     std::thread::Builder::new().name("apphost-out".into()).spawn(move || {
         let mut w = std::io::BufWriter::with_capacity(1 << 20, writer);
         let raw = formats & FMT_BGRX != 0;
+        let deltas = !raw && formats & appwire::FMT_DELTA != 0;
+        // The last frame this viewer has of each window, for deltas.
+        let mut has: HashMap<u32, Arc<Frame>> = HashMap::new();
         while let Ok(o) = rx.recv() {
             let m = match o {
-                Out::Msg(m) => m,
+                Out::Msg(m) => { if let Msg::Gone { id } = m { has.remove(&id); } m }
                 Out::Frame(id, f) if raw => Msg::Frame { id, w: f.w, h: f.h, format: FMT_BGRX, data: f.px.clone() },
+                Out::Frame(id, f) if deltas => {
+                    let prev = has.get(&id).filter(|p| (p.w, p.h) == (f.w, f.h)).map(|p| p.px.as_slice());
+                    let rects = appwire::changed(prev, &f.px, f.w as usize, f.h as usize);
+                    let data = appwire::delta(&f.px, f.w as usize, &rects);
+                    has.insert(id, f.clone());
+                    Msg::Frame { id, w: f.w, h: f.h, format: appwire::FMT_DELTA, data }
+                }
                 Out::Frame(id, f) => match crate::export::encode(&f.px, f.w, f.h, f.w * 4, true, quality.clamp(10, 100)) {
                     Ok(j) => Msg::Frame { id, w: f.w, h: f.h, format: appwire::FMT_JPEG, data: j },
                     Err(e) => { log::warn!("app host: encoding: {e:#}"); continue; }

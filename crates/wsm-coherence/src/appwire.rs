@@ -9,11 +9,18 @@
 //! Server to client:
 //! - `WINDOW` (1): id `u32`, width, height (`u32`, pixels), title, app id. New, or changed.
 //! - `FRAME` (2): id, width, height, format `u8` (`FMT_JPEG`, `FMT_BGRX`: rows of 4 bytes a pixel,
-//!   no padding), then the bytes. Only once the client said `NEXT` for the window since the last.
+//!   no padding, `FMT_DELTA`: see below), then the bytes. Only once the client said `NEXT` for the
+//!   window since the last.
+//!
+//! `FMT_DELTA` is lossless and carries only what changed since the last frame sent to this
+//! client: a count `u32`, then that many rectangles, each x, y, width, height (`u32`), a `u32`
+//! length and the rectangle's BGRX rows compressed as one raw LZ4 block. The first frame of a
+//! window, and the first after a resize, is one rectangle covering it all; until then the client
+//! keeps the picture it has.
 //! - `GONE` (3): id. The window closed.
 //!
 //! Client to server:
-//! - `HELLO` (64): token, formats `u8` (bit 0 JPEG, bit 1 BGRX), JPEG quality `u8`.
+//! - `HELLO` (64): token, formats `u8` (bit 0 JPEG, bit 1 BGRX, bit 2 delta), JPEG quality `u8`.
 //! - `NEXT` (65): id. Ready for the window's next frame (flow control: one in flight a window).
 //! - `POINTER` (66): id, x, y (`f32`, the window's pixels).
 //! - `BUTTON` (67): id, button `u32` (Linux input code: 0x110 left, 0x111 right, 0x112 middle),
@@ -30,6 +37,75 @@ use std::io::{Read, Write};
 
 pub const FMT_JPEG: u8 = 1;
 pub const FMT_BGRX: u8 = 2;
+pub const FMT_DELTA: u8 = 4;
+
+/// Side of the squares compared to find what changed.
+const TILE: usize = 64;
+
+/// The changed rectangles of `cur` against `prev` (BGRX, `w` x `h`, no padding): squares of
+/// `TILE` that differ, joined along each row of squares. All of it without `prev`.
+pub fn changed(prev: Option<&[u8]>, cur: &[u8], w: usize, h: usize) -> Vec<(usize, usize, usize, usize)> {
+    let Some(prev) = prev.filter(|p| p.len() == cur.len()) else { return vec![(0, 0, w, h)] };
+    let mut out = Vec::new();
+    for ty in (0..h).step_by(TILE) {
+        let th = TILE.min(h - ty);
+        let mut run: Option<usize> = None;
+        let cols = w.div_ceil(TILE);
+        for tx in 0..=cols {
+            let differs = tx < cols && {
+                let (x0, x1) = (tx * TILE * 4, ((tx + 1) * TILE).min(w) * 4);
+                (ty..ty + th).any(|y| { let r = y * w * 4; prev[r + x0..r + x1] != cur[r + x0..r + x1] })
+            };
+            match (differs, run) {
+                (true, None) => run = Some(tx),
+                (false, Some(start)) => {
+                    let x = start * TILE;
+                    out.push((x, ty, (tx * TILE).min(w) - x, th));
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    // A run of rows changed the same across: one rectangle (a scrolled page, a redrawn panel).
+    let mut joined: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(out.len());
+    for r in out {
+        match joined.iter_mut().rev().find(|j| j.0 == r.0 && j.2 == r.2 && j.1 + j.3 == r.1) {
+            Some(j) => j.3 += r.3,
+            None => joined.push(r),
+        }
+    }
+    joined
+}
+
+/// A `FMT_DELTA` frame's bytes: `rects` of `cur` (BGRX, `w` wide).
+pub fn delta(cur: &[u8], w: usize, rects: &[(usize, usize, usize, usize)]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(64 + cur.len() / 8);
+    o.extend((rects.len() as u32).to_le_bytes());
+    let mut rows = Vec::new();
+    for &(x, y, rw, rh) in rects {
+        rows.clear();
+        for yy in y..y + rh { let r = (yy * w + x) * 4; rows.extend_from_slice(&cur[r..r + rw * 4]); }
+        let z = lz4_flex::block::compress(&rows);
+        for v in [x, y, rw, rh, z.len()] { o.extend((v as u32).to_le_bytes()); }
+        o.extend(z);
+    }
+    o
+}
+
+/// Applies a `FMT_DELTA` frame to `px` (BGRX, `w` x `h`): what `wsmbridge apps` does, in Swift.
+#[cfg(test)]
+pub fn apply_delta(px: &mut [u8], w: usize, h: usize, data: &[u8]) -> Result<()> {
+    let mut r = R(data);
+    for _ in 0..r.u32()? {
+        let (x, y, rw, rh, n) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
+        if x + rw > w || y + rh > h { bail!("a rectangle outside the window"); }
+        let rows = lz4_flex::block::decompress(r.take(n)?, rw * rh * 4).context("a rectangle that does not decompress")?;
+        if rows.len() != rw * rh * 4 { bail!("a rectangle of the wrong size"); }
+        for (i, row) in rows.chunks_exact(rw * 4).enumerate() { let o = ((y + i) * w + x) * 4; px[o..o + rw * 4].copy_from_slice(row); }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -158,6 +234,26 @@ mod tests {
         let mut r = &stream[..];
         for m in &all { assert_eq!(&read(&mut r).unwrap(), m); }
         assert!(read(&mut r).is_err(), "nothing after the last");
+    }
+
+    #[test]
+    fn deltas_rebuild_the_frame_exactly() {
+        let (w, h) = (200usize, 150usize);
+        let a: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let mut b = a.clone();
+        for y in 70..90 { for x in 130..135 { b[(y * w + x) * 4 + 1] ^= 0xff; } }
+        b[(149 * w + 199) * 4] ^= 1;
+        let rects = changed(Some(&a), &b, w, h);
+        assert_eq!(rects, [(128, 64, 64, 64), (192, 128, 8, 22)]);
+        let mut seen = a.clone();
+        apply_delta(&mut seen, w, h, &delta(&b, w, &rects)).unwrap();
+        assert!(seen == b);
+        assert_eq!(changed(Some(&b), &b, w, h), []);
+        assert_eq!(changed(None, &b, w, h), [(0, 0, w, h)]);
+        let mut fresh = vec![0; w * h * 4];
+        apply_delta(&mut fresh, w, h, &delta(&b, w, &changed(None, &b, w, h))).unwrap();
+        assert!(fresh == b);
+        assert!(apply_delta(&mut fresh, 10, 10, &delta(&b, w, &[(0, 0, w, h)])).is_err());
     }
 
     #[test]

@@ -20,3 +20,6 @@ wayland-backend = "0.3"
 wayland-scanner = "0.31"
 jpeg-encoder = "0.7"
 bitflags = "2"
+
+[dependencies]
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
