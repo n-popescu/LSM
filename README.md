@@ -154,16 +154,20 @@ macOS-supported AMD GPU is passed through (`wsm create --passthrough`). Setup, d
 | `wsm exec [--root] -- cmd args` | run a command; stdin/stdout/stderr streamed, exit code returned; `--root` runs as root (lite base) |
 | `wsm run --detach -- cmd args` / `wsm jobs` / `wsm kill ID` | background job that outlives the SSH session (log in `~/.wsm/jobs/ID/log`) |
 | `wsm start [--cold]` / `wsm stop [--shutdown\|--kill]` | resume or cold boot / suspend (default) |
-| `wsm list`, `wsm status`, `wsm logs [--file serial-timed.log]` | |
+| `wsm list`, `wsm status` | |
+| `wsm logs [wsmd\|wsm\|qemu\|serial\|boot\|coherence] [-f] [-l warn] [--since 1h] [-g TEXT]` | read or follow any log; `--list` shows them all |
 | `wsm cp SRC DST [-r]` | copy; guest paths start with `:` |
 | `wsm mount [W:]` / `wsm unmount [W:]` | guest home as a Windows drive (WebDAV) |
 | `wsm share DIR [--as NAME]` / `wsm unshare NAME` | Windows folder in the guest at `~/win/NAME` |
 | `wsm gui start\|stop\|logout\|status` | desktop window of a GPU instance |
 | `wsm create [--gpu] [--ram MiB] [--vcpus N]` / `wsm delete` | instances (overlays on a read-only base) |
 | `wsm base build\|build-lite\|import\|export\|list` | make or move a base image (`lite-data BASE --extras PACK` rebuilds only a lite base's tools-pack template) |
-| `wsm doctor [--fix]` | host checks; `--fix` sets the per-user GPU preference for QEMU |
+| `wsm doctor [--fix] [--json]` | host, service and running-VM checks with a numbered list of fixes; `--fix` sets the per-user GPU preference for QEMU (Windows) |
+| `wsm report [-o FILE]` | diagnostics bundle for a bug report: doctor output and logs (no keys, no disks, Mac serials redacted) |
 
-All instance commands take `--name N` (default `default`). Only one GPU instance runs at a time.
+All instance commands take `--name N` (default `default`) and `-v`/`-vv` for more output on the
+terminal. Only one GPU instance runs at a time. Every process logs to `<home>/logs/` (see
+[docs/LINUX.md](docs/LINUX.md#diagnostics-doctor-logs-report)).
 
 ## Security notes
 

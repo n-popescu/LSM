@@ -5,6 +5,7 @@ mod daemon;
 mod desktop;
 mod doctor;
 mod jobs;
+mod logs;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -115,12 +116,37 @@ enum Cmd {
     Status,
     /// List instances and their state
     List,
-    /// Show instance logs
+    /// Show logs: wsm, wsmd, coherence, linux-window (in ~/.local/share/wsm/logs), or the instance's
+    /// qemu (QEMU's stderr), serial (macOS console), boot (console with timestamps). Default: wsmd.
     Logs {
-        #[arg(long, default_value = "qemu.err.log")]
-        file: String,
-        #[arg(long, default_value_t = 60)]
+        component: Option<String>,
+        /// A file in the instance's logs directory instead (e.g. qemu.err.log.1)
+        #[arg(long)]
+        file: Option<String>,
+        /// Lines to show from the end
+        #[arg(long, short = 't', default_value_t = 80)]
         tail: usize,
+        /// Keep printing new lines as they are written
+        #[arg(long, short = 'f')]
+        follow: bool,
+        /// Only this level and worse: error, warn, info, debug
+        #[arg(long, short = 'l')]
+        level: Option<String>,
+        /// Only lines from the last DURATION: 30s, 10m, 2h, 1d
+        #[arg(long)]
+        since: Option<String>,
+        /// Only lines containing this text
+        #[arg(long, short = 'g')]
+        grep: Option<String>,
+        /// List the log files and their sizes
+        #[arg(long)]
+        list: bool,
+    },
+    /// Write a diagnostics bundle (doctor output, logs, manifests; no keys, no disks) for a bug report
+    Report {
+        /// Where to write it (default: ./wsm-report-<time>.tar.gz)
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
     },
     /// Create an instance from a base image
     Create {
@@ -141,11 +167,14 @@ enum Cmd {
         passthrough: Vec<String>,
     },
     Delete,
-    /// Check the host and runtime
+    /// Check the host, runtime, service and running VMs, and say how to fix what's wrong
     Doctor {
-        /// Apply the per-user GPU preference if it is missing
+        /// Apply the fixes that need no root (Windows: the per-user GPU preference)
         #[arg(long)]
         fix: bool,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
     },
     /// Copy files; prefix guest paths with ':' (wsm cp :/tmp/a.txt .)
     Cp {
@@ -354,13 +383,9 @@ fn run() -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Logs { file, tail } => {
-            let d = InstanceDirs::new(&paths::home()?, name);
-            let s = std::fs::read_to_string(d.logs().join(&file)).with_context(|| format!("no log {file}"))?;
-            let lines: Vec<_> = s.lines().collect();
-            for l in &lines[lines.len().saturating_sub(tail)..] { println!("{l}"); }
-            Ok(0)
-        }
+        Cmd::Logs { component, file, tail, follow, level, since, grep, list } =>
+            logs::run(name, logs::Opts { component, file, tail, follow, level, since, grep, list }),
+        Cmd::Report { out } => logs::report(out),
         Cmd::Create { gpu, base, ram, vcpus, resolution, passthrough } => {
             // Linux: render the guest at the monitor's size so the window maps 1:1 (or exactly 2:1).
             let resolution = resolution.or_else(|| {
@@ -373,7 +398,7 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         Cmd::Delete => { rpc("delete", name, json!({}))?; Ok(0) }
-        Cmd::Doctor { fix } => doctor::run(fix),
+        Cmd::Doctor { fix, json } => doctor::run(fix, json),
         Cmd::Cp { src, dst, recursive } => {
             ensure_running(name, true)?;
             let (m, key) = target_for(name)?;

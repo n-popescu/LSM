@@ -1,0 +1,33 @@
+# Changelog
+
+## Unreleased (Linux fork)
+
+### Linux and Arch support
+- KVM host support: Unix sockets for the daemon, QMP, serial and migration; the distribution's QEMU,
+  OVMF and OpenCore templates; sshfs for `wsm mount`. Arch `PKGBUILD`, systemd user unit, modprobe
+  config, shell completions.
+- `wsm doctor` checks for Linux hosts (KVM, `ignore_msrs`, QEMU version and features, GPUs and VFIO).
+
+### Desktop on Hyprland
+- `wsm gui start` puts the macOS desktop (QEMU GTK window, monitor refresh rate) on its own
+  workspace; `wsm gui stop` parks it on a hidden special workspace. Two-way clipboard (`wsm clip`).
+- `wsm gui apps`: each macOS window becomes its own Wayland window (`wsm-coherence`).
+- `wsm linux-window`: a Linux window streamed into macOS, with keyboard input sent back.
+- GPU passthrough (`wsm create --passthrough`) for AMD cards macOS supports.
+
+### Performance
+- Release builds at `opt-level = 3`; qcow2 L2 cache; splice-based suspend/resume streams.
+- vCPUs pinned one per physical core, QEMU's other threads on the remaining cores; desktop instances
+  default to cores minus 2 vCPUs and 6 GiB on 16 GiB hosts; `+invtsc` for instances that can't suspend.
+- `wsm tune`: turns off the macOS UI effects that cost most without a GPU.
+- A patched QEMU build (`packaging/arch/qemu-wsm`) lifts the ~33 fps VNC cap for per-app windows
+  (measured 33 -> 142-167 fps).
+
+### Diagnostics
+- Logging in every process (`<home>/logs/`), with slow-operation warnings, a stuck-request
+  watchdog, per-VM health sampling (vCPU wait, main-thread saturation, swap, PSI), QEMU exit status,
+  guest panic detection, and panic backtraces.
+- `wsm doctor` rewritten: grouped checks with ok/info/warn/FAIL and fixes, live checks of running
+  VMs, recent log problems, `--json`.
+- `wsm logs` (any component; follow, level, time and text filters), `wsm report` (diagnostics bundle).
+- CI on Linux (with a QEMU suspend/resume smoke test), Arch (`makepkg`) and Windows.

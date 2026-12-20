@@ -2,6 +2,7 @@
 name = "wsm-coherence"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 # Per-app macOS windows on a Wayland desktop (Linux only).
 [target.'cfg(target_os = "linux")'.dependencies]

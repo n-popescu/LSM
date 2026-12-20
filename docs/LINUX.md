@@ -102,3 +102,55 @@ OVMF, the accelerator, QMP and the migration stream before a 1-18 GB base is inv
 - Per-app windows (`wsm gui apps`) go through QEMU's VNC server, which stock QEMU caps at ~33 Hz.
   `packaging/arch/qemu-wsm/build.sh` builds a patched `qemu-system-x86_64` into wsm's runtime
   directory; see [HYPRLAND.md](HYPRLAND.md#macos-apps-as-hyprland-windows-wsm-gui-apps).
+
+## Diagnostics: doctor, logs, report
+
+**`wsm doctor`** checks everything that decides whether macOS runs and how well, grouped by area:
+host (CPU frequency governor, hugepages, free memory, CPU pressure), virtualization (KVM,
+`ignore_msrs`), QEMU and firmware, desktop (Hyprland, monitor, clipboard), graphics (GPUs macOS can
+drive, IOMMU, VFIO), storage (free space; btrfs copy-on-write, tmpfs or network filesystems),
+tools, the wsm service, and recent warnings and errors in the logs. For each **running** VM it
+also checks whether QMP answers quickly, whether the vCPUs are pinned, which refresh rate QEMU got,
+whether SSH answers, and takes a one-second health sample. Each check is `ok`, `info`, `warn` or
+`FAIL`. The report ends with a numbered list of what to fix and how. `--json` gives the same data for
+scripts. The exit code is 1 when anything fails.
+
+**Logs.** Every process writes its own log under `~/.local/share/wsm/logs/` (`wsm.log`,
+`wsmd.log`, `coherence.log`, `linux-window.log`). Each line has a UTC timestamp, level, pid and
+thread (`req-12` is the daemon's 12th request). Files rotate at 8 MiB and three generations are kept.
+Per-instance logs are in `instances/<name>/logs/` (`qemu.err.log`, `serial.log`, `serial-timed.log`).
+
+```sh
+wsm logs                      # the daemon, last 80 lines
+wsm logs -f -l warn           # follow, warnings and errors only
+wsm logs wsmd --since 1h -g slow
+wsm logs qemu                 # QEMU's stderr for --name (default instance)
+wsm logs boot                 # macOS console with seconds since QEMU started
+wsm logs --list               # every log file, size and age
+```
+
+What shows up without asking:
+- **`slow:` warnings.** Each step has a time budget: resume (5 s), cold boot to SSH (60 s), saving
+  state (2 s + 1 s per GiB of RAM), QMP answers (1 s), hyprctl (0.5 s), wsmd pings (0.5 s), SSH
+  commands (10 s), frame copies in per-app mode (12 ms). Anything over budget is logged as a
+  warning, and the CLI prints it on the terminal.
+- **Stuck requests.** wsmd warns about a request still running after 10 s, 30 s, 1 min, 2 min, and
+  so on, naming the command and the instance.
+- **`health '<vm>':` warnings.** Every 15 s wsmd samples each running VM and warns when something
+  holds it back: vCPUs waiting for a host CPU, QEMU's main thread (display, VNC, disk I/O)
+  saturated, guest RAM swapped out on the host, or host memory, CPU or I/O pressure (PSI). The full
+  numbers are logged at debug level (`wsm logs -g health`).
+- **QEMU exits.** The exit status, plus the end of `qemu.err.log` when QEMU didn't exit cleanly.
+- **Guest trouble.** macOS kernel panics, watchdog timeouts and jetsam kills seen on the serial
+  console are logged as errors.
+- **Panics in wsm itself.** These are logged with a backtrace before the process exits.
+
+Levels: `WSM_LOG=trace|debug|info|warn|error|off` sets what goes to the files (default `debug`).
+`WSM_LOG_STDERR=...` sets what goes to the terminal (the CLI's default is `warn`; `-v` and `-vv`
+raise it).
+
+**`wsm report`** writes `wsm-report-<time>.tar.gz` for a bug report. It contains the doctor output
+(text and JSON), the end of every log, per-instance manifests (Mac serial numbers, UUID and MAC
+address redacted) and basic system information. SSH keys, disks, saved RAM and the daemon token are
+never included. Logs contain local paths and the macOS console output, so read the bundle before
+sharing it.

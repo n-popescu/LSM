@@ -6,6 +6,8 @@ members = ["crates/wsm-core", "crates/wsm-cli", "crates/wsmd", "crates/wsm-build
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+# let-chains in edition 2024.
+rust-version = "1.88"
 
 [workspace.dependencies]
 anyhow = "1"

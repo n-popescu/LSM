@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (build, test, clippy, QEMU smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: QEMU and firmware for the smoke test
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf
+      - run: cargo build --locked --all-targets
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Suspend/resume smoke test (TCG, no KVM on hosted runners)
+        run: cargo run --locked --release -p wsm-core --example suspend_smoke -- tcg
+
+  arch:
+    name: Arch Linux (makepkg)
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Toolchain
+        run: pacman -Syu --noconfirm --needed git rust
+      - uses: actions/checkout@v4
+      - name: Build and check the package as an unprivileged user
+        run: |
+          useradd -m builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          cd packaging/arch
+          # -d: runtime dependencies (QEMU, OVMF, ...) are not needed to build and test.
+          su builder -c "makepkg -d --noconfirm"
+          ls -l *.pkg.tar.zst
+          pacman -Qip *.pkg.tar.zst | head -20
+
+  windows:
+    name: Windows (build, clippy)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p wsm-cli -p wsmd -p wsm-core -p wsm-builder
+      - run: cargo clippy --locked -p wsm-cli -p wsmd -p wsm-core -p wsm-builder --all-targets -- -D warnings
+      - run: cargo test --locked -p wsm-core

@@ -93,7 +93,12 @@ fn dispatch(mgr: &Arc<Manager>, req: Request, s: Stream, mut w: Stream) -> Resul
         "share" => mgr.share(a["folder"].as_str().unwrap_or_default()),
         "gui" => mgr.gui(n, a["action"].as_str().unwrap_or("start")),
         "lease" => { mgr.lease(n, a["delta"].as_i64().unwrap_or(0) as i32); Ok(json!({})) }
-        "quit" => { info!("quit requested; exiting (running VMs keep running)"); log::logger().flush(); std::process::exit(0) }
+        "quit" => {
+            info!("quit requested; exiting (running VMs keep running)");
+            if let Ok(h) = paths::home() { let _ = std::fs::remove_file(info_path(&h)); }
+            log::logger().flush();
+            std::process::exit(0)
+        }
         other => Err(anyhow::anyhow!("unknown command {other}")),
     };
     let (ok, r) = match result {

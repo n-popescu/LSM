@@ -171,8 +171,13 @@ shuts them down cleanly and the next start cold-boots (about 25 s).
 
 ## Troubleshooting
 
+Start with `wsm doctor`. It checks the running VM too (pinning, refresh rate, a health sample).
+Then try `wsm logs -l warn --since 1h`. Anything slow or stuck is logged there with what was being
+done.
+
 | Symptom | Fix |
 |---|---|
+| Stutters that come and go | `wsm logs -g health`: shows whether vCPUs waited for the CPU, guest RAM was swapped, or the host was under memory or I/O pressure |
 | `wsm gui start` opens a separate viewer window | QEMU has no GTK UI: `sudo pacman -S qemu-ui-gtk`, then `wsm stop && wsm gui start` |
 | Window appears on the current workspace at boot | Add the `windowrulev2` line above |
 | Cmd shortcuts trigger Hyprland | Use the `macos` submap (Super+Escape) |

@@ -98,7 +98,8 @@ pub struct Report {
     pub problems: Vec<String>,
 }
 
-pub fn is_vcpu(name: &str) -> bool { name.starts_with("CPU ") && name.contains("/KVM") }
+/// "CPU 3/KVM" (or "/TCG" without KVM): QEMU's vCPU thread names with debug-threads=on.
+pub fn is_vcpu(name: &str) -> bool { name.starts_with("CPU ") && name.contains('/') }
 
 pub fn compare(a: &Sample, b: &Sample) -> Report {
     let dt = b.at.duration_since(a.at).max(Duration::from_millis(1));
