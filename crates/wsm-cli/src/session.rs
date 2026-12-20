@@ -422,6 +422,7 @@ impl Agent {
         *self.mode.lock().unwrap() = want;
         self.mac_input(want == Mode::MacOs);
         self.start_proxies();
+        if let Some(c) = self.contained.lock().unwrap().as_ref() { c.on_hyprland(want == Mode::Linux); }
         log::info!("session: {} mode in {} ms", want.name(), t.elapsed().as_millis());
         format!("{} mode", want.name())
     }

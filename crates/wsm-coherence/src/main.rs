@@ -25,6 +25,8 @@ mod tile;
 #[cfg(target_os = "linux")]
 mod apphost;
 #[cfg(target_os = "linux")]
+mod appview;
+#[cfg(target_os = "linux")]
 mod appwire;
 
 #[cfg(target_os = "linux")]
@@ -45,6 +47,7 @@ fn main() {
 fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--export" || a == "--export-test") { return run_export(&args); }
+    if args.first().is_some_and(|a| a == "--app-view") { return appview::run(); }
     if args.first().is_some_and(|a| a == "--app-run") { return apphost::launch(&args[1..]); }
     if args.first().is_some_and(|a| a == "--app-host") { return run_app_host(&args[1..]); }
     let mut a = args.into_iter();

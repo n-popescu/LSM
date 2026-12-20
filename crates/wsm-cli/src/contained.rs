@@ -28,11 +28,29 @@ pub struct Contained {
     stop: Arc<AtomicBool>,
     host: Mutex<Child>,
     bridge: Arc<Mutex<Option<Child>>>,
+    /// `wsm-coherence --app-view`: the windows on Hyprland, in Linux mode.
+    view: Mutex<Option<Child>>,
     coherence: PathBuf,
 }
 
 impl Contained {
     pub fn alive(&self) -> bool { matches!(self.host.lock().unwrap().try_wait(), Ok(None)) }
+
+    /// Show the windows on Hyprland too (Linux mode) or not (macOS mode, where macOS shows them).
+    pub fn on_hyprland(&self, show: bool) {
+        let mut v = self.view.lock().unwrap();
+        if let Some(c) = v.as_mut() && (!show || !matches!(c.try_wait(), Ok(None))) {
+            let _ = c.kill();
+            let _ = c.wait();
+            *v = None;
+        }
+        if show && v.is_none() {
+            match Command::new(&self.coherence).arg("--app-view").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                Ok(c) => { log::info!("contained: windows on Hyprland (pid {})", c.id()); *v = Some(c); }
+                Err(e) => log::warn!("contained: starting the Hyprland view: {e}"),
+            }
+        }
+    }
 
     /// Start `cmd` (a shell command line) inside the app host.
     pub fn launch(&self, cmd: &str) -> Result<()> {
@@ -45,6 +63,7 @@ impl Contained {
 impl Drop for Contained {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.on_hyprland(false);
         if let Some(mut c) = self.bridge.lock().unwrap().take() { let _ = c.kill(); let _ = c.wait(); }
         let mut h = self.host.lock().unwrap();
         let _ = h.kill();
@@ -118,7 +137,7 @@ pub fn start(t: &Target) -> Result<Contained> {
             }
         })?;
     }
-    Ok(Contained { stop, host: Mutex::new(host), bridge, coherence })
+    Ok(Contained { stop, host: Mutex::new(host), bridge, view: Mutex::new(None), coherence })
 }
 
 /// One request to the app host's sway (its IPC: type 0 runs commands, 4 is the tree).
