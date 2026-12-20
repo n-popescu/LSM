@@ -89,14 +89,32 @@ Done, without root:
   `linux-window` go through `batch_quiet`, which keeps them out of the logs.
 - doctor: an audio check that tells "no sound server" apart from "QEMU lacks the audio module".
 
-Still open, needs the owner (root, or files that aren't on the machine):
-- `kvm.ignore_msrs=1` (FAIL in doctor; the guest panics without it).
-- packages: `qemu-img` (FAIL; even `suspend_smoke` stops without it), `qemu-ui-gtk`,
-  `qemu-audio-pipewire` (QEMU has no audio driver at all now), `sshfs`, `vulkan-tools`;
-  `vm.max_map_count=4194304` for the GPU instance.
-- the OpenCore template (`opencore-intel.img`) from the upstream release ZIP.
-- a macOS Tahoe installer ISO (26.4+ for the GPU instance).
-- then: `suspend_smoke`, `wsm base build`, `wsm create`, and the checklist below from step 1.
+Later the same day, after the owner ran the root steps (`ignore_msrs`, packages, `max_map_count`):
+- `wsm doctor`: everything ok. `suspend_smoke` passes on KVM with sound: cold start 0.33 s, save
+  (47 MB) 0.16 s, resume 0.33 s.
+- OpenCore templates from upstream `wsm-setup.zip` v0.1.0 (sha256 matches its `SHA256SUMS`;
+  kept in `~/.cache/wsm-downloads/wsm-v0.1.0`) in `~/.local/share/wsm/runtime/firmware/`. Intel
+  template's `config.plist`: `Kernel > Add` empty, one kernel patch (early serial output),
+  `SecureBootModel` Disabled, **`csr-active-config` 0 (SIP fully on)**, ScanPolicy 0x301, boot-args
+  `-v keepsyms=1 serial=3 debug=0x108`. SIP on may block the unsigned reims kexts: check when
+  `opencore::add_kexts` runs for the GPU instance.
+- Patched QEMU built (`packaging/arch/qemu-wsm/build.sh`, 11.1.4, all audio drivers built in) in
+  `runtime/qemu`; `display = "viewer"` in config.toml (the VM survives logging out).
+- reims-vgpu built with `meson` from a private venv (`~/.cache/wsm/meson-venv`), since the script
+  insists on a `meson` command and Arch's isn't installed.
+- Installer: Tahoe **26.7.4 (25G429)** `InstallAssistant.pkg` (18,391,199,226 bytes, SHA-1
+  `13c7d3da6ab7f7628d088bcb9eb3702bea408294` from Apple's catalog, product 142-74223) from
+  swcdn.apple.com in `~/.cache/wsm-downloads/tahoe-26.7.4-25G429/`. 26.4+ for the GPU; 27.x drops
+  Intel. The builder has never run on it.
+
+Open:
+- `wsm base build` takes an installer *ISO* (APM disk, one HFS+ volume with `Install macOS
+  Tahoe.app` and `BaseSystem/BaseSystem.dmg`, what `createinstallmedia` writes), not the pkg.
+  Turning the pkg into that on Linux is not solved yet.
+- `qemu-img` on Arch reads bzip2 .dmg only with `qemu-block-dmg` (doctor checks it now), and has no
+  LZFSE at all: check how BaseSystem.dmg is compressed before relying on stage 0.
+- The build's progress markers reach the host through the kernel's serial output (OpenCore's
+  "early serial output" patch, measured on 26.3): check they still appear with 26.7.4.
 
 ## 2. Bring-up checklist (never run on real hardware)
 

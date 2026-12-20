@@ -248,6 +248,13 @@ fn host_checks(r: &mut Report, home: &Path, rt: &Runtime, fix: bool) {
     }
     let qi = rt.qemu_img();
     r.check(qi.exists(), Status::Fail, "qemu-img", found(&qi).unwrap_or_default(), "not found", "sudo pacman -S qemu-img");
+    // `wsm base build` converts the installer's BaseSystem.dmg. A modular distribution QEMU (Arch)
+    // lists dmg as supported but ships its bzip2 decompressor as a separate module.
+    if !cfg!(windows) && qi.starts_with("/usr/bin") && Path::new("/usr/lib/qemu").is_dir() {
+        let bz2 = Path::new("/usr/lib/qemu/block-dmg-bz2.so").exists();
+        r.check(bz2, Status::Warn, "qemu-img dmg", "bzip2 .dmg module present (wsm base build)",
+            "no bzip2 .dmg module: wsm base build may fail to convert the installer's BaseSystem.dmg", "sudo pacman -S qemu-block-dmg");
+    }
     let (code, vars) = (rt.ovmf_code(), rt.ovmf_vars());
     r.check(code.exists() && vars.exists(), Status::Fail, "OVMF firmware", format!("{}", code.display()), "not found", "sudo pacman -S edk2-ovmf");
     let tmpl = rt.oc_template(v.oc_variant());
