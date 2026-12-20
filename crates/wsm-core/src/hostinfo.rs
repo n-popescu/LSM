@@ -334,3 +334,10 @@ pub fn physical_cores() -> Vec<String> {
 pub fn vcpu_core_plan(cores: &[String], vcpus: usize) -> Option<Vec<String>> {
     (vcpus <= cores.len()).then(|| cores.iter().rev().take(vcpus).cloned().collect())
 }
+
+/// Whether this QEMU binary has the packaging/arch/qemu-wsm VNC patch (it then reads
+/// `QEMU_VNC_REFRESH_MS`, so per-app windows aren't capped at ~33 fps).
+pub fn qemu_vnc_refresh_patched(qemu: &std::path::Path) -> bool {
+    const NEEDLE: &[u8] = b"QEMU_VNC_REFRESH_MS";
+    std::fs::read(qemu).is_ok_and(|b| b.windows(NEEDLE.len()).any(|w| w == NEEDLE))
+}

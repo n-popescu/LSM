@@ -108,6 +108,9 @@ pub fn run(fix: bool) -> Result<i32> {
             .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "gtk"));
         line(gtk, "desktop window", if gtk { "QEMU GTK UI present (redraws at the monitor refresh rate)" }
             else { "QEMU has no GTK UI: `sudo pacman -S qemu-ui-gtk` (else VNC, capped at ~33 Hz)" });
+        let fast = hostinfo::qemu_vnc_refresh_patched(&q);
+        line(fast, "per-app windows", if fast { "patched QEMU: follows the monitor refresh rate" }
+            else { "stock QEMU caps `wsm gui apps` at ~33 fps; packaging/arch/qemu-wsm/build.sh lifts it (optional)" });
     }
     line(wsm_core::hypr::available(), "Hyprland", if wsm_core::hypr::available() { "hyprctl reachable (workspace placement on)" } else { "not detected (the desktop opens as a normal window)" });
     if let Some((w, h, hz)) = wsm_core::hypr::focused_monitor() {

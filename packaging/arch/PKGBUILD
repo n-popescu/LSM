@@ -52,6 +52,9 @@ package() {
   install -Dm755 "$srcdir/target/release/wsm-coherence" "$pkgdir/usr/bin/wsm-coherence"
   install -Dm644 packaging/linux/wsmd.service   "$pkgdir/usr/lib/systemd/user/wsmd.service"
   install -Dm644 packaging/linux/wsm-kvm.conf   "$pkgdir/etc/modprobe.d/wsm-kvm.conf"
+  # Optional: patched QEMU that lifts the ~33 fps VNC cap for per-app windows (see HYPRLAND.md).
+  install -Dm755 packaging/arch/qemu-wsm/build.sh "$pkgdir/usr/share/wsm/qemu-wsm/build.sh"
+  install -Dm644 packaging/arch/qemu-wsm/vnc-refresh-interval.patch "$pkgdir/usr/share/wsm/qemu-wsm/vnc-refresh-interval.patch"
   # OpenCore templates are not in the repository; drop them here (or in ~/.local/share/wsm/runtime/firmware).
   install -dm755 "$pkgdir/usr/share/wsm/firmware"
   local w="$srcdir/target/release/wsm"

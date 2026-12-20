@@ -8,13 +8,69 @@ use std::time::{Duration, Instant};
 /// The special workspace that parks hidden desktops.
 pub const HIDDEN: &str = "special:wsm";
 
-/// Running inside a Hyprland session with hyprctl on PATH?
+/// A running Hyprland session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instance {
+    pub signature: String,
+    /// Its Wayland socket (e.g. `wayland-1`), when known.
+    pub wl_socket: Option<String>,
+    /// Found on disk rather than inherited: commands must be pointed at it explicitly.
+    pub discovered: bool,
+}
+
+/// The Hyprland session to talk to: this process's own, else the newest live one of this user.
+/// wsmd started by systemd at login has no `HYPRLAND_INSTANCE_SIGNATURE`, but still has to hide
+/// the QEMU window and read the monitor's refresh rate.
+pub fn instance() -> Option<Instance> {
+    if let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE") {
+        return Some(Instance { signature: sig.to_string_lossy().into_owned(), wl_socket: std::env::var("WAYLAND_DISPLAY").ok(), discovered: false });
+    }
+    instance_in(&std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("hypr"))
+}
+
+fn instance_in(base: &std::path::Path) -> Option<Instance> {
+    let mut best: Option<(std::time::SystemTime, Instance)> = None;
+    for e in std::fs::read_dir(base).ok()?.flatten() {
+        // hyprland.lock: the compositor's pid, then its Wayland socket name.
+        let Ok(lock) = std::fs::read_to_string(e.path().join("hyprland.lock")) else { continue };
+        let mut lines = lock.lines();
+        let Some(pid) = lines.next().and_then(|l| l.trim().parse::<u32>().ok()) else { continue };
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() { continue; }
+        let t = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        let inst = Instance {
+            signature: e.file_name().to_string_lossy().into_owned(),
+            wl_socket: lines.next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()),
+            discovered: true,
+        };
+        if best.as_ref().is_none_or(|(bt, _)| t > *bt) { best = Some((t, inst)); }
+    }
+    best.map(|b| b.1)
+}
+
+/// Running inside (or next to) a Hyprland session, with hyprctl on PATH?
 pub fn available() -> bool {
-    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && crate::hostinfo::which("hyprctl").is_some()
+    crate::hostinfo::which("hyprctl").is_some() && instance().is_some()
+}
+
+/// Environment that puts a child process (QEMU's GTK window) into the Hyprland session when this
+/// process wasn't started inside it. Empty when it was, or when there is none.
+pub fn session_env() -> Vec<(String, String)> {
+    match instance() {
+        Some(i) if i.discovered => {
+            let mut e = vec![("HYPRLAND_INSTANCE_SIGNATURE".to_string(), i.signature)];
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() && let Some(w) = i.wl_socket {
+                e.push(("WAYLAND_DISPLAY".into(), w));
+            }
+            e
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn hyprctl(args: &[&str]) -> Option<String> {
-    let o = Command::new("hyprctl").args(args).output().ok()?;
+    let mut c = Command::new("hyprctl");
+    if let Some(i) = instance().filter(|i| i.discovered) { c.args(["--instance", &i.signature]); }
+    let o = c.args(args).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
@@ -103,6 +159,20 @@ pub fn guest_resolution(w: u32, h: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_live_instance_on_disk() {
+        let dir = std::env::temp_dir().join(format!("wsm-hypr-test-{}", std::process::id()));
+        let live = dir.join("hypr").join("live_sig");
+        let dead = dir.join("hypr").join("dead_sig");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::write(live.join("hyprland.lock"), format!("{}\nwayland-1\n", std::process::id())).unwrap();
+        std::fs::write(dead.join("hyprland.lock"), "4000000000\nwayland-2\n").unwrap();
+        let i = instance_in(&dir.join("hypr")).unwrap();
+        assert_eq!((i.signature.as_str(), i.wl_socket.as_deref(), i.discovered), ("live_sig", Some("wayland-1"), true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn resolution_policy() {

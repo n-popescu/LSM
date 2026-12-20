@@ -25,6 +25,8 @@ struct Shm {
     pool: wl_shm_pool::WlShmPool,
     bufs: [wl_buffer::WlBuffer; 2],
     busy: [bool; 2],
+    /// What each buffer is missing relative to the shadow (it was last drawn frames ago).
+    stale: [Rect; 2],
 }
 
 impl Drop for Shm {
@@ -92,7 +94,7 @@ impl State {
         let pool = self.shm.create_pool(fd.as_fd(), len as i32, qh, ());
         let mk = |i: usize| pool.create_buffer((i * one) as i32, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, (key, i));
         let bufs = [mk(0), mk(1)];
-        Ok(Shm { ptr, len, _fd: fd, pool, bufs, busy: [false; 2] })
+        Ok(Shm { ptr, len, _fd: fd, pool, bufs, busy: [false; 2], stale: [Rect::new(0, 0, w, h); 2] })
     }
 
     /// Reconcile host windows with the guest's current layout.
@@ -186,9 +188,17 @@ impl State {
                 }
             }
             drop(fb);
-            // shadow -> shm buffer (whole buffer: it may be two frames old).
+            // shadow -> shm buffer: this frame's damage plus whatever changed since this buffer was
+            // last drawn, rather than the whole window every frame.
             let one = r.w as usize * r.h as usize * 4;
-            unsafe { std::ptr::copy_nonoverlapping(win.shadow.as_ptr(), shm.ptr.add(idx * one), one); }
+            let c = d.union(&shm.stale[idx]).intersect(&Rect::new(0, 0, r.w, r.h));
+            for y in c.y..c.bottom() {
+                let off = y as usize * stride + c.x as usize * 4;
+                let n = c.w as usize * 4;
+                unsafe { std::ptr::copy_nonoverlapping(win.shadow.as_ptr().add(off), shm.ptr.add(idx * one + off), n); }
+            }
+            shm.stale[idx] = Rect::default();
+            shm.stale[1 - idx] = shm.stale[1 - idx].union(&d);
             shm.busy[idx] = true;
             win.surface.attach(Some(&shm.bufs[idx]), 0, 0);
             win.surface.damage_buffer(d.x, d.y, d.w, d.h);

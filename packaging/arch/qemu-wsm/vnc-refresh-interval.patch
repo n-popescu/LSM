@@ -1,0 +1,54 @@
+diff --git a/ui/vnc.c b/ui/vnc.c
+index 68ca4a6..1577bb9 100644
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -56,9 +56,37 @@
+ #include "io/dns-resolver.h"
+ #include "monitor/monitor.h"
+ 
+-#define VNC_REFRESH_INTERVAL_BASE GUI_REFRESH_INTERVAL_DEFAULT
++/*
++ * QEMU_VNC_REFRESH_MS sets the fastest refresh (default 30 ms, about 33 Hz),
++ * so a client on a 144 Hz monitor can ask for 7. While it is set, an idle
++ * display also backs off to at most 500 ms instead of 3 s, and the first
++ * change after idle snaps straight back to the fast rate.
++ */
++static int vnc_refresh_base_ms;
++static int vnc_refresh_max_ms;
++
++static void vnc_refresh_init_intervals(void)
++{
++    const char *s;
++    int v;
++
++    if (vnc_refresh_base_ms) {
++        return;
++    }
++    s = g_getenv("QEMU_VNC_REFRESH_MS");
++    v = s ? atoi(s) : 0;
++    if (v >= 4 && v <= GUI_REFRESH_INTERVAL_DEFAULT) {
++        vnc_refresh_base_ms = v;
++        vnc_refresh_max_ms = 500;
++    } else {
++        vnc_refresh_base_ms = GUI_REFRESH_INTERVAL_DEFAULT;
++        vnc_refresh_max_ms = GUI_REFRESH_INTERVAL_IDLE;
++    }
++}
++
++#define VNC_REFRESH_INTERVAL_BASE (vnc_refresh_init_intervals(), vnc_refresh_base_ms)
+ #define VNC_REFRESH_INTERVAL_INC  50
+-#define VNC_REFRESH_INTERVAL_MAX  GUI_REFRESH_INTERVAL_IDLE
++#define VNC_REFRESH_INTERVAL_MAX  (vnc_refresh_init_intervals(), vnc_refresh_max_ms)
+ static const struct timeval VNC_REFRESH_STATS = { 0, 500000 };
+ static const struct timeval VNC_REFRESH_LOSSY = { 2, 0 };
+ 
+@@ -3276,7 +3304,8 @@ static void vnc_refresh(DisplayChangeListener *dcl)
+ 
+     if (has_dirty && rects) {
+         vd->dcl.update_interval /= 2;
+-        if (vd->dcl.update_interval < VNC_REFRESH_INTERVAL_BASE) {
++        if (vnc_refresh_max_ms != GUI_REFRESH_INTERVAL_IDLE ||
++            vd->dcl.update_interval < VNC_REFRESH_INTERVAL_BASE) {
+             vd->dcl.update_interval = VNC_REFRESH_INTERVAL_BASE;
+         }
+     } else {

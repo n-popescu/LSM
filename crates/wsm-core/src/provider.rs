@@ -102,20 +102,23 @@ pub enum Display {
 
 /// GTK when this process can reach a desktop session (Wayland or X) and QEMU has the GTK UI
 /// (Arch: `qemu-ui-gtk`, part of `qemu-desktop`/`qemu-full`); else VNC. `WSM_DISPLAY=gtk|vnc` overrides.
-/// Probed once per process: wsmd is long-lived and spawns many VMs.
+/// The QEMU probe runs once per process (wsmd is long-lived and spawns many VMs).
 pub fn desktop_display(rt: &Runtime) -> Display {
-    static MODE: std::sync::OnceLock<Display> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        match std::env::var("WSM_DISPLAY").as_deref() {
-            Ok("vnc") => return Display::Vnc,
-            Ok("gtk") => return Display::Gtk,
-            _ => {}
-        }
-        let session = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
-        if !session { return Display::Vnc; }
+    match std::env::var("WSM_DISPLAY").as_deref() {
+        Ok("vnc") => return Display::Vnc,
+        Ok("gtk") => return Display::Gtk,
+        _ => {}
+    }
+    // Checked every start: wsmd may come up (systemd, at login) before the compositor does.
+    let session = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
+        || crate::hypr::session_env().iter().any(|(k, _)| k == "WAYLAND_DISPLAY");
+    if !session { return Display::Vnc; }
+    static GTK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let gtk = *GTK.get_or_init(|| {
         let o = Command::new(rt.qemu()).args(["-display", "help"]).output();
-        if o.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "gtk")) { Display::Gtk } else { Display::Vnc }
-    })
+        o.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "gtk"))
+    });
+    if gtk { Display::Gtk } else { Display::Vnc }
 }
 
 /// `DDDD:BB:DD.F` (lowercase hex), as in /sys/bus/pci/devices.
@@ -271,6 +274,14 @@ pub fn build_env(m: &Manifest, rt: &Runtime, logs: &Path) -> Vec<(String, String
     ];
     #[cfg(unix)]
     e.push(("TMPDIR".to_string(), logs.display().to_string()));
+    // Stock QEMU's VNC server refreshes at most every 30 ms (~33 Hz). QEMU built with
+    // packaging/arch/qemu-wsm reads this and keeps up with the monitor (7 ms at 144 Hz); stock
+    // QEMU ignores it.
+    #[cfg(target_os = "linux")]
+    {
+        e.push(("QEMU_VNC_REFRESH_MS".into(), vnc_refresh_ms(refresh_hz()).to_string()));
+        e.extend(crate::hypr::session_env());
+    }
     if m.gpu {
         e.push(("REIMS_VGPU_WINDOW".into(), "1".into()));
         e.push(("REIMS_VGPU_LOG".into(), "info".into()));
@@ -278,6 +289,21 @@ pub fn build_env(m: &Manifest, rt: &Runtime, logs: &Path) -> Vec<(String, String
         e.push(("REIMS_VGPU_LAB_LOG_DIR".into(), fwd(logs)));
     }
     e
+}
+
+/// Refresh rate to aim for: `WSM_REFRESH_HZ`, else the focused Hyprland monitor's, else 60.
+#[cfg(target_os = "linux")]
+fn refresh_hz() -> f64 {
+    std::env::var("WSM_REFRESH_HZ").ok().and_then(|v| v.parse().ok())
+        .or_else(|| crate::hypr::available().then(crate::hypr::focused_monitor).flatten().map(|m| m.2))
+        .unwrap_or(60.0)
+}
+
+/// One frame at `hz`, in whole milliseconds rounded down (so 144 Hz → 6 ms, never slower than
+/// the monitor), within what the patched QEMU accepts (4..=30).
+pub fn vnc_refresh_ms(hz: f64) -> u32 {
+    if hz.is_nan() || hz <= 0.0 { return 30; }
+    ((1000.0 / hz) as u32).clamp(4, 30)
 }
 
 /// Rotate `name.log` -> `name.log.1` .. keeping `keep` generations.
@@ -427,6 +453,16 @@ mod tests {
         assert!(a.iter().any(|x| x.contains("apple-gfx-pci")));
         assert!(a.windows(2).any(|w| w[0] == "-incoming" && w[1] == "unix:C:/w/instances/default/migrate.sock"));
         assert!(a.windows(2).any(|w| w[0] == "-m" && w[1] == "4096M"));
+    }
+
+    #[test]
+    fn refresh_interval() {
+        assert_eq!(vnc_refresh_ms(60.0), 16);
+        assert_eq!(vnc_refresh_ms(143.98), 6);
+        assert_eq!(vnc_refresh_ms(240.0), 4);
+        assert_eq!(vnc_refresh_ms(500.0), 4);
+        assert_eq!(vnc_refresh_ms(20.0), 30);
+        assert_eq!(vnc_refresh_ms(0.0), 30);
     }
 
     #[test]
