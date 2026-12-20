@@ -41,6 +41,15 @@ const PAYLOAD: &[(&str, &[u8])] = &[
     ("com.wsm.clt.plist", include_bytes!("../../../guest/build/com.wsm.clt.plist")),
 ];
 
+/// Single-user shell: find the raw disk whose first bytes are `tag` (a tar the host attached) and
+/// unpack it into `/`. Retried for a minute: the disk may sit on a SATA controller that macOS probes
+/// only after the shell is up (Tahoe 26.7 does; 26.3 had it ready). Lists the disks it saw if not.
+fn seed_cmd(tag: &str) -> String {
+    format!("i=0; while [ $i -lt 30 ]; do for d in /dev/rdisk[0-9]*; do case $d in *s[0-9]*) continue;; esac; \
+             if dd if=$d bs=512 count=1 2>/dev/null | head -c {n} | grep -q '^{tag}'; then tar -xf $d -C / && echo WSM-SEED-$((2+2)) && i=99; break; fi; done; \
+             [ $i -ge 99 ] && break; sleep 2; i=$((i+1)); done; [ $i -ge 99 ] || echo WSM-SEED-MISSING $(ls /dev/rdisk*)", n = tag.len())
+}
+
 const ISO_BASESYSTEM: &str = "Install macOS Tahoe/BaseSystem/BaseSystem.dmg";
 const TARGET_BYTES: u64 = 64 << 30;
 const INSTALL_PEAK_BYTES: u64 = 40 << 30;
@@ -388,12 +397,7 @@ fn stage1_seed(rt: &Runtime, w: &Work, progress: Progress) -> Result<()> {
         if t.elapsed() > Duration::from_secs(120) { bail!("single-user shell never ran a command"); }
     }
     vm.con.sh("mount -uw / && echo WSM-RW-$((1+1))", "WSM-RW-2", Duration::from_secs(60))?;
-    vm.con.sh(
-        "for d in /dev/rdisk[0-9]*; do case $d in *s[0-9]*) continue;; esac; \
-         if dd if=$d bs=512 count=1 2>/dev/null | head -c 9 | grep -q '^wsm-build'; then tar -xf $d -C / && echo WSM-SEED-$((2+2)); fi; done",
-        "WSM-SEED-4",
-        Duration::from_secs(60),
-    )?;
+    vm.con.sh(&seed_cmd("wsm-build"), "WSM-SEED-4", Duration::from_secs(90))?;
     vm.con.sh("sh /wsm-build/stage1.sh", "WSM-BUILD: stage1 done", Duration::from_secs(60))?;
     vm.con.send("halt")?;
     anyhow::ensure!(vm.wait_exit(Duration::from_secs(120))?, "BaseSystem did not halt");
@@ -676,9 +680,7 @@ pub fn run_lite(home: &Path, rt: &Runtime, iso: &Path, extras: Option<&Path>, pr
             if t.elapsed() > Duration::from_secs(120) { bail!("single-user shell never ran a command"); }
         }
         vm.con.sh("mount -uw / && echo WSM-RW-$((1+1))", "WSM-RW-2", Duration::from_secs(60))?;
-        vm.con.sh(
-            "for d in /dev/rdisk[0-9]*; do case $d in *s[0-9]*) continue;; esac;              if dd if=$d bs=512 count=1 2>/dev/null | head -c 9 | grep -q '^wsm-lite'; then tar -xf $d -C / && echo WSM-SEED-$((2+2)); fi; done",
-            "WSM-SEED-4", Duration::from_secs(60))?;
+        vm.con.sh(&seed_cmd("wsm-lite"), "WSM-SEED-4", Duration::from_secs(90))?;
         vm.con.sh("sh /wsm-lite/setup.sh", "WSM-LITE-SETUP-DONE", Duration::from_secs(120))?;
         vm.con.send("halt")?;
         anyhow::ensure!(vm.wait_exit(Duration::from_secs(120))?, "BaseSystem did not halt");
@@ -732,5 +734,17 @@ mod tests {
         }
         assert!(is_installed_boot("Kernel boot args: '-v keepsyms=1 serial=3 debug=0x108 '"));
         assert!(!is_installed_boot("loginwindow started inside Recovery"));
+    }
+
+    #[test]
+    fn seed_cmd_is_valid_sh() {
+        let c = super::seed_cmd("wsm-build");
+        assert!(c.contains("head -c 9 | grep -q '^wsm-build'"));
+        assert!(!c.contains('\n'));
+        #[cfg(unix)]
+        {
+            let st = std::process::Command::new("sh").args(["-n", "-c", &c]).status().unwrap();
+            assert!(st.success(), "sh -n rejected: {c}");
+        }
     }
 }

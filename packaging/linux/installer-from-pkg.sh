@@ -4,8 +4,13 @@
 # with one HFS+ volume "Install macOS <Name>", holding what `createinstallmedia` would put there:
 #
 #   /Install macOS <Name>.app                                  (the package's Payload)
-#   /Install macOS <Name>.app/Contents/SharedSupport/SharedSupport.dmg  (what its postinstall links)
+#   /Install macOS <Name>.app/Contents/SharedSupport/SharedSupport.dmg  (a copy of the whole .pkg)
 #   /BaseSystem/BaseSystem.dmg, BaseSystem.chunklist           (from SharedSupport's update zip)
+#
+# SharedSupport.dmg is the *package*, not the dmg inside it: the package's postinstall hard-links
+# PACKAGE_PATH there, and Tahoe 26.7's installer opens it as a "pkgdmg" (finds the dmg's offset in the
+# xar and checks the package's footer). The bare dmg fails with "pkgdmg is missing a footer" and
+# "the installer is damaged".
 #
 # Not bootable on a Mac (no boot.efi or .IAPhysicalMedia): wsm boots BaseSystem itself and only
 # needs the volume to run startosinstall from.
@@ -13,7 +18,8 @@
 #   sudo packaging/linux/installer-from-pkg.sh InstallAssistant.pkg "macOS Tahoe 26.7.4.img"
 #
 # Root: creating, mounting and filling an HFS+ volume. Needs hfsprogs (mkfs.hfsplus), parted,
-# util-linux, cpio, python3 and 7z; pbzx.py and bxdiff.py next to it. Scratch space: about the size of SharedSupport.dmg again, next
+# util-linux, cpio, python3 and 7z; pbzx.py and bxdiff.py next to it. Scratch space: about twice the
+# size of SharedSupport.dmg (it and the update zip inside it, both temporary), next
 # to the output (WSM_INSTALLER_TMP to put it elsewhere).
 set -euo pipefail
 # Never stop silently: name the command that failed.
@@ -76,7 +82,8 @@ vol=${app%.app}
 say "$app, SharedSupport.dmg $(( ss_len / 1048576 )) MiB"
 
 # Disk: APM with one HFS+ partition (what the guest's build script mounts in Recovery).
-size=$(( (ss_len + 3 * 1024 * 1024 * 1024) / 1048576 ))   # MiB: SharedSupport + app + BaseSystem + slack
+pkg_size=$(stat -c %s "$pkg")
+size=$(( (pkg_size + 3 * 1024 * 1024 * 1024) / 1048576 ))   # MiB: the package + app + BaseSystem + slack
 say "creating $out ($size MiB, sparse)"
 truncate -s "${size}M" "$out"
 chown "$owner" "$out"
@@ -96,9 +103,9 @@ rmdir "$mnt/Applications"
 ss="$mnt/$app/Contents/SharedSupport"
 mkdir -p "$ss"; chmod 0755 "$ss"
 
-say "copying SharedSupport.dmg (several minutes)"
-dd if="$pkg" of="$ss/SharedSupport.dmg" iflag=skip_bytes,count_bytes skip="$ss_off" count="$ss_len" bs=16M status=progress
-[[ $(stat -c %s "$ss/SharedSupport.dmg") -eq $ss_len ]] || die "SharedSupport.dmg came out short (disk full?)"
+say "copying the package as SharedSupport.dmg (several minutes)"
+dd if="$pkg" of="$ss/SharedSupport.dmg" bs=16M status=progress
+[[ $(stat -c %s "$ss/SharedSupport.dmg") -eq $pkg_size ]] || die "SharedSupport.dmg came out short (disk full?)"
 chmod 0644 "$ss/SharedSupport.dmg"
 
 # BaseSystem: SharedSupport.dmg holds the update zip (com_apple_MobileAsset_MacSoftwareUpdate/*.zip).
@@ -108,9 +115,11 @@ chmod 0644 "$ss/SharedSupport.dmg"
 # describes the result and is checked.
 say "extracting BaseSystem (the update zip first: several minutes)"
 tmp=$(mktemp -d "${WSM_INSTALLER_TMP:-$(dirname "$out")}/.wsm-installer.XXXXXX")
-zip=$(7z l -slt "$ss/SharedSupport.dmg" | sed -n 's|^Path = \(.*com_apple_MobileAsset_MacSoftwareUpdate/[^/]*\.zip\)$|\1|p' | sed -n 1p)
+range "$ss_off" "$ss_len" > "$tmp/SharedSupport.dmg"
+zip=$(7z l -slt "$tmp/SharedSupport.dmg" | sed -n 's|^Path = \(.*com_apple_MobileAsset_MacSoftwareUpdate/[^/]*\.zip\)$|\1|p' | sed -n 1p)
 [[ -n $zip ]] || die "no MacSoftwareUpdate zip in SharedSupport.dmg"
-7z e -y -o"$tmp" "$ss/SharedSupport.dmg" "$zip" >/dev/null
+7z e -y -o"$tmp" "$tmp/SharedSupport.dmg" "$zip" >/dev/null
+rm -f "$tmp/SharedSupport.dmg"
 z="$tmp/$(basename "$zip")"
 listing=$(7z l -slt "$z" | sed -n 's#^Path = \(AssetData/.*BaseSystem\.\(dmg\|chunklist\)\)$#\1#p')
 dmg=$(grep -m1 '^AssetData/Restore/x86_64BaseSystem\.dmg$' <<<"$listing" \
