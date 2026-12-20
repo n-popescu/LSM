@@ -316,7 +316,9 @@ to VNC frames. `WSM_RENDER_NODE` picks the render node (default `/dev/dri/render
 Measured without macOS, in a bare QEMU with the real exporter: 179 frames/s on the 180 Hz
 monitor, copy included. `REIMS_VGPU_EXPORT_TEST=1` makes the exporter draw a colour that changes
 every frame instead of the display (black with no guest); sampled on screen with `grim`, the
-colours changed every sample, so those are distinct frames, not repeated ones. The exporter wakes
+colours changed every sample, so those are distinct frames, not repeated ones. (A test exporter that fills
+GBM buffers through a CPU mapping shows partly drawn frames unless it brackets the writes with
+`DMA_BUF_IOCTL_SYNC`: that's the test tool, not this path.) The exporter wakes
 on a condvar at each present (no polling) and draws on an unshared queue. The stats line
 (`wsm-coherence --stats`, or coherence.log at debug every 10 s) shows `GPU: N frames/s, guest M
 presents/s, slowest draw, slowest copy`: with macOS running, guest presents/s is the rate macOS

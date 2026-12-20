@@ -182,7 +182,14 @@ pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
                 let cmds = action(&ev, &map);
                 if !cmds.is_empty() { hypr::batch_quiet(&cmds); }
             }
-            if !stop.load(Ordering::SeqCst) { log::warn!("proxies: the bridge's session ended"); }
+            // Either way the sync thread has nobody to talk to.
+            if !stop.swap(true, Ordering::SeqCst) {
+                if sh.map.lock().unwrap().is_none() {
+                    log::warn!("proxies: the guest's wsmbridge said nothing: it predates `wsmbridge proxies` (update WSM Bridge in macOS); no proxy windows this session");
+                } else {
+                    log::warn!("proxies: the bridge's session ended");
+                }
+            }
         })?;
     }
     {
