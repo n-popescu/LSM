@@ -1083,6 +1083,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "log",
+ "rustix",
  "serde",
  "serde_json",
  "wsm-builder",
