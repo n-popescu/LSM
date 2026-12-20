@@ -146,6 +146,8 @@ enum Cmd {
     },
     /// Stop the background service
     Quit,
+    /// Print a shell completion script (bash, zsh, fish, elvish, powershell)
+    Completions { shell: clap_complete::Shell },
 }
 
 #[derive(Subcommand)]
@@ -325,6 +327,11 @@ fn run() -> Result<i32> {
         }
         Cmd::Base(b) => base(b),
         Cmd::Uninstall { yes, portable } => uninstall(yes, portable),
+        Cmd::Completions { shell } => {
+            use clap::CommandFactory;
+            clap_complete::generate(shell, &mut Cli::command(), "wsm", &mut std::io::stdout());
+            Ok(0)
+        }
         Cmd::Quit => {
             let home = paths::home()?;
             if let Ok(info) = wsm_core::proto::read_info(&home) { let _ = wsm_core::proto::call(&info, "quit", "", json!({}), |_| {}); }

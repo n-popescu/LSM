@@ -14,3 +14,4 @@ serde_json.workspace = true
 wsm-core.workspace = true
 wsm-builder = { path = "../wsm-builder" }
 clap.workspace = true
+clap_complete = "4"

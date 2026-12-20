@@ -50,6 +50,11 @@ package() {
   install -Dm644 packaging/linux/wsm-kvm.conf   "$pkgdir/etc/modprobe.d/wsm-kvm.conf"
   # OpenCore templates are not in the repository; drop them here (or in ~/.local/share/wsm/runtime/firmware).
   install -dm755 "$pkgdir/usr/share/wsm/firmware"
+  local w="$srcdir/target/release/wsm"
+  install -dm755 "$pkgdir/usr/share/bash-completion/completions" "$pkgdir/usr/share/zsh/site-functions" "$pkgdir/usr/share/fish/vendor_completions.d"
+  "$w" completions bash > "$pkgdir/usr/share/bash-completion/completions/wsm"
+  "$w" completions zsh  > "$pkgdir/usr/share/zsh/site-functions/_wsm"
+  "$w" completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/wsm.fish"
   install -Dm644 docs/LINUX.md "$pkgdir/usr/share/doc/wsm/LINUX.md"
   install -Dm644 README.md     "$pkgdir/usr/share/doc/wsm/README.md"
 }

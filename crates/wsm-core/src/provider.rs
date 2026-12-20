@@ -113,6 +113,13 @@ pub fn fwd(p: &Path) -> String { p.display().to_string().replace('\\', "/") }
 /// validated against it, and a base installed under one model must boot under the same one.
 pub const CPU_MODEL: &str = "Haswell-noTSX,stepping=3,vendor=GenuineIntel,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-arat,-pcid,-tsc-deadline,enforce";
 
+/// qcow2 metadata cache. Every guest read first maps the cluster through an L2 table; a miss costs an
+/// extra host read. 16 MiB of L2 cache covers 128 GiB of 64 KiB clusters, so the whole 18 GB base plus
+/// overlay stays cached. QEMU's default is only 1 MiB on Windows (8 GiB covered: random reads across a
+/// full base thrash it). Linux defaults to up to 32 MiB but is given the same explicit value.
+/// The memory is allocated lazily, and cache-clean-interval returns idle entries after 10 minutes.
+pub const QCOW2_TUNING: &str = "l2-cache-size=16M,cache-clean-interval=600";
+
 /// The AppleSMC device macOS requires (QEMU's documented OSK string).
 pub const APPLESMC: &str = "isa-applesmc,osk=ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
 
@@ -144,14 +151,14 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     p("-device"); p("ich9-ahci,id=sata,addr=0x2");
     p("-drive"); p(&format!("id=opencore,if=none,format=raw,snapshot=on,file={}", m.oc_image.replace('\\', "/")));
     p("-device"); p("ide-hd,bus=sata.2,drive=opencore,bootindex=1");
-    p("-drive"); p(&format!("id=disk,if=none,format=qcow2,discard=unmap,detect-zeroes=unmap,file={}", fwd(&d.disk())));
+    p("-drive"); p(&format!("id=disk,if=none,format=qcow2,discard=unmap,detect-zeroes=unmap,{QCOW2_TUNING},file={}", fwd(&d.disk())));
     p("-device"); p("ide-hd,bus=sata.3,drive=disk,rotation_rate=1");
     if d.config_disk().exists() {
         p("-drive"); p(&format!("id=cfg,if=none,format=raw,snapshot=on,file={}", fwd(&d.config_disk())));
         p("-device"); p("ide-hd,bus=sata.4,drive=cfg");
     }
     if d.data_disk().exists() {
-        p("-drive"); p(&format!("id=data,if=none,format=qcow2,discard=unmap,detect-zeroes=unmap,file={}", fwd(&d.data_disk())));
+        p("-drive"); p(&format!("id=data,if=none,format=qcow2,discard=unmap,detect-zeroes=unmap,{QCOW2_TUNING},file={}", fwd(&d.data_disk())));
         p("-device"); p("ide-hd,bus=sata.5,drive=data,rotation_rate=1");
     }
     p("-netdev"); p(&format!("user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:{}-:22", m.ssh_port));
@@ -333,6 +340,7 @@ mod tests {
         assert!(!a.iter().any(|x| x.contains("apple-gfx-pci")));
         assert!(!a.contains(&"-incoming".to_string()));
         assert!(a.iter().any(|x| x == "ICH9-LPC.disable_s3=1"), "headless guests must not be able to sleep");
+        assert!(a.iter().any(|x| x.starts_with("id=disk,") && x.contains("l2-cache-size=16M")), "qcow2 cache tuning");
     }
 
     #[test]

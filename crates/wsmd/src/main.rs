@@ -83,7 +83,9 @@ fn main() -> Result<()> {
     let listener = Listener::bind(&pipe)?;
     let token = random_hex(16);
     let info = DaemonInfo { pipe, token: token.clone(), pid: std::process::id(), protocol: PROTOCOL_VERSION };
+    // The file holds the request token: owner-only, on every host.
     std::fs::write(info_path(&home), serde_json::to_string(&info)?)?;
+    wsm_core::ssh::restrict_to_owner(&info_path(&home));
     let mgr = Arc::new(Manager::new(home));
     {
         let m = mgr.clone();
