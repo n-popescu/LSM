@@ -279,6 +279,23 @@ zoom, minimise (to `special:wsm-min`), restore from the Dock, close and title-ba
 Hyprland; Hyprland's focus brings the proxy to the front. `ci-test.sh` drives a proxy through
 AppKit on the macOS runner. Not done: the z-order part (covered Linux windows) above.
 
+**Since then (2026-12-20, run with macOS):** proxies reconnect on their own (2 s, doubling to
+30 s) when their SSH session ends, as it does when the session boots the VM before SSH is up, and
+the bridge's stderr is logged. Each proxied Linux window loses Hyprland's look in macOS mode
+(`NATIVE_LOOK` in proxies.rs: border, rounding, shadow, blur, dim, opacity, animations, through
+`set_prop`) and gets it back in Linux mode, so the macOS title bar meets it edge to edge.
+
+**reims-vgpu's own window as the desktop (`gpu_window = true`).** Headless reims (the default)
+currently hands QEMU and the GPU exporter an all-black display on this machine, though macOS
+draws: with its own window the same boot shows the desktop, and VNC reads it too. Not yet
+explained; the export patch is not it (off, still black). With `gpu_window`, the proxies' loop
+treats the window (class `reims-vgpu`, `DESKTOP_CLASS`) as the macOS desktop: floating, exactly
+over the guest monitor, frameless, lowered under the Linux windows whenever Hyprland raises it,
+on the macOS workspace in macOS mode and on `special:wsm` in Linux mode. wsmd starts it with
+`REIMS_VGPU_WINDOW_CAPTURE=0`, so a click into macOS never captures the pointer or keyboard.
+`provider::tests::linux_gpu_argv_is_reims_vgpu_with_vnc` reads the real config: it fails on a
+machine with `gpu_window = true`.
+
 ### B. Linux mode: render occluded macOS windows
 
 Linux mode crops each macOS window out of the single VNC framebuffer, so where macOS windows overlap,

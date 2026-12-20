@@ -417,6 +417,9 @@ pub fn build_env(m: &Manifest, rt: &Runtime, logs: &Path) -> Vec<(String, String
         // Headless unless asked: the device still feeds QEMU's console, so the VNC socket (coherence,
         // viewer) shows the accelerated desktop. With gpu_window the library also opens its window.
         if !crate::config::load().gpu_window { e.push(("REIMS_VGPU_WINDOW".into(), "0".into())); }
+        // The window is the macOS desktop under Linux windows (wsm session): a click into it must
+        // not capture the pointer or the keyboard away from them. The pointer goes in as the tablet.
+        else { e.push(("REIMS_VGPU_WINDOW_CAPTURE".into(), "0".into())); }
         e.push(("REIMS_VGPU_LOG".into(), "info".into()));
         // Without its window the library offers macOS one fixed mode (1920x1080, 60 Hz);
         // packaging/arch/reims/headless-mode.patch makes it this one: the instance's size at the

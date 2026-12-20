@@ -27,6 +27,22 @@ use serde_json::{Value, json};
 use wsm_core::hypr;
 use wsm_core::ssh::{self, Target};
 
+/// reims-vgpu's own window (`gpu_window`): in macOS mode it is the desktop, over the guest's
+/// monitor and under every Linux window.
+pub const DESKTOP_CLASS: &str = "reims-vgpu";
+
+/// What a Linux window loses in macOS mode, so the proxy's title bar meets it edge to edge and
+/// macOS draws the only frame and shadow: (property, value), and "unset" gives each back.
+const NATIVE_LOOK: [(&str, &str); 7] = [
+    ("border_size", "0"), ("rounding", "0"), ("no_shadow", "1"), ("no_blur", "1"), ("no_dim", "1"), ("opaque", "1"),
+    // Hyprland's own slide would trail every step of a drag in macOS.
+    ("no_anim", "1"),
+];
+
+fn look(addr: &str, native: bool) -> impl Iterator<Item = String> + '_ {
+    NATIVE_LOOK.iter().map(move |(p, v)| format!("setprop address:{addr} {p} {}", if native { v } else { &"unset" }))
+}
+
 /// Where minimised Linux windows wait for the Dock to give their proxy back.
 pub const MINIMIZED: &str = "special:wsm-min";
 /// How long a window keeps the geometry macOS gave it before Hyprland's is sent back: during a
@@ -109,7 +125,7 @@ fn action(ev: &Value, map: &Map) -> Vec<String> {
 /// step with Hyprland. Dropping it ends both, and the bridge closes every proxy.
 pub struct Proxies {
     stop: Arc<AtomicBool>,
-    child: Mutex<Child>,
+    sh: Arc<Shared>,
 }
 
 impl Proxies {
@@ -120,12 +136,26 @@ impl Proxies {
 impl Drop for Proxies {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut c) = self.child.lock() { let _ = c.kill(); let _ = c.wait(); }
+        if let Some(mut c) = self.sh.child.lock().unwrap().take() { let _ = c.kill(); let _ = c.wait(); }
+        // Linux mode: Hyprland's own look again.
+        let styled: Vec<String> = self.sh.styled.lock().unwrap().drain().collect();
+        let desk = self.sh.desktop.lock().unwrap().take();
+        let mut cmds: Vec<String> = styled.iter().filter(|a| Some(*a) != desk.as_ref()).flat_map(|a| look(a, false)).collect();
+        // The macOS desktop's own window waits out of sight (Linux mode shows macOS apps as windows).
+        if let Some(d) = desk { cmds.push(format!("movetoworkspacesilent {},address:{d}", hypr::HIDDEN)); }
+        if !cmds.is_empty() { hypr::batch_quiet(&cmds); }
     }
 }
 
 struct Shared {
-    stdin: Mutex<ChildStdin>,
+    /// The bridge's session; `None` between two (`generation` counts them).
+    stdin: Mutex<Option<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+    generation: std::sync::atomic::AtomicU64,
+    /// The desktop window, put away in Linux mode.
+    desktop: Mutex<Option<String>>,
+    /// Windows given the native look (`NATIVE_LOOK`), the desktop window among them.
+    styled: Mutex<HashSet<String>>,
     map: Mutex<Option<Map>>,
     /// Windows whose geometry macOS just gave, until when.
     held: Mutex<HashMap<String, Instant>>,
@@ -136,9 +166,13 @@ struct Shared {
 }
 
 impl Shared {
+    /// False when no bridge session takes it (the events thread starts the next one).
     fn send(&self, v: &Value) -> bool {
         let mut i = self.stdin.lock().unwrap();
-        writeln!(i, "{v}").and_then(|_| i.flush()).is_ok()
+        let Some(w) = i.as_mut() else { return false };
+        if writeln!(w, "{v}").and_then(|_| w.flush()).is_ok() { return true; }
+        *i = None;
+        false
     }
 }
 
@@ -153,47 +187,63 @@ pub fn remote_command() -> String {
 /// Starts the proxies (the bridge must be installed).
 pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
     let (mon_name, origin, size) = hypr::guest_monitor_geometry().context("no guest monitor in Hyprland")?;
-    let mut c = ssh::command(t, None);
-    c.arg(remote_command()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = c.spawn().context("running ssh for the bridge's proxies")?;
-    let stdin = child.stdin.take().context("proxies stdin")?;
-    let stdout = child.stdout.take().context("proxies stdout")?;
     let stop = Arc::new(AtomicBool::new(false));
-    let sh = Arc::new(Shared { stdin: Mutex::new(stdin), map: Mutex::new(None), held: Mutex::default(),
-                                minimized: Mutex::default(), active: Mutex::new(hypr::active_window()) });
+    let sh = Arc::new(Shared { stdin: Mutex::new(None), child: Mutex::new(None), generation: Default::default(), desktop: Mutex::default(), styled: Mutex::default(), map: Mutex::new(None),
+                                held: Mutex::default(), minimized: Mutex::default(), active: Mutex::new(hypr::active_window()) });
     log::info!("proxies: started for the macOS workspace on {mon_name}");
     {
         let (sh, stop) = (sh.clone(), stop.clone());
+        let (user, port, key) = (t.user.to_string(), t.port, t.key.to_path_buf());
         std::thread::Builder::new().name("proxies-events".into()).spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                let Ok(ev) = serde_json::from_str::<Value>(&line) else { log::debug!("proxies: {line}"); continue };
-                if ev["ev"] == "hello" {
-                    let guest = (ev["w"].as_f64().unwrap_or(0.0), ev["h"].as_f64().unwrap_or(0.0));
-                    let m = Map::new(origin, size, guest);
-                    log::info!("proxies: guest screen {}x{} points over {size:?} at {origin:?}: {m:?}", guest.0, guest.1);
-                    *sh.map.lock().unwrap() = m;
-                    continue;
+            // One bridge session after another: SSH is not up yet when a session boots the VM,
+            // the bridge may be updated under it, the guest may sleep.
+            let mut wait = Duration::from_secs(2);
+            while !stop.load(Ordering::SeqCst) {
+                let mut c = ssh::command(&Target { user: &user, port, key: &key }, None);
+                c.arg(remote_command()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+                let mut child = match c.spawn() {
+                    Ok(c) => c,
+                    Err(e) => { log::warn!("proxies: running ssh: {e}"); return; }
+                };
+                let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else { return };
+                let _ = std::thread::Builder::new().name("proxies-stderr".into()).spawn(move || {
+                    for l in BufReader::new(stderr).lines().map_while(Result::ok) { log::info!("proxies (bridge): {l}"); }
+                });
+                *sh.stdin.lock().unwrap() = child.stdin.take();
+                *sh.child.lock().unwrap() = Some(child);
+                sh.generation.fetch_add(1, Ordering::SeqCst);
+                let began = Instant::now();
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(ev) = serde_json::from_str::<Value>(&line) else { log::debug!("proxies: {line}"); continue };
+                    if ev["ev"] == "hello" {
+                        let guest = (ev["w"].as_f64().unwrap_or(0.0), ev["h"].as_f64().unwrap_or(0.0));
+                        let m = Map::new(origin, size, guest);
+                        log::info!("proxies: guest screen {}x{} points over {size:?} at {origin:?}: {m:?}", guest.0, guest.1);
+                        *sh.map.lock().unwrap() = m;
+                        continue;
+                    }
+                    let Some(map) = *sh.map.lock().unwrap() else { continue };
+                    let id = ev["id"].as_str().unwrap_or_default().to_string();
+                    match ev["ev"].as_str() {
+                        Some("moved" | "resized") => { sh.held.lock().unwrap().insert(id.clone(), Instant::now() + HOLD); }
+                        Some("minimized") => { sh.minimized.lock().unwrap().insert(id.clone()); }
+                        Some("restored") => { sh.minimized.lock().unwrap().remove(&id); }
+                        Some("focus") => { *sh.active.lock().unwrap() = Some(id.clone()); }
+                        _ => {}
+                    }
+                    let cmds = action(&ev, &map);
+                    if !cmds.is_empty() { hypr::batch_quiet(&cmds); }
                 }
-                let Some(map) = *sh.map.lock().unwrap() else { continue };
-                let id = ev["id"].as_str().unwrap_or_default().to_string();
-                match ev["ev"].as_str() {
-                    Some("moved" | "resized") => { sh.held.lock().unwrap().insert(id.clone(), Instant::now() + HOLD); }
-                    Some("minimized") => { sh.minimized.lock().unwrap().insert(id.clone()); }
-                    Some("restored") => { sh.minimized.lock().unwrap().remove(&id); }
-                    Some("focus") => { *sh.active.lock().unwrap() = Some(id.clone()); }
-                    _ => {}
-                }
-                let cmds = action(&ev, &map);
-                if !cmds.is_empty() { hypr::batch_quiet(&cmds); }
-            }
-            // Either way the sync thread has nobody to talk to.
-            if !stop.swap(true, Ordering::SeqCst) {
-                if sh.map.lock().unwrap().is_none() {
-                    log::warn!("proxies: the guest's wsmbridge said nothing: it predates `wsmbridge proxies` (update WSM Bridge in macOS); no proxy windows this session");
-                } else {
-                    log::warn!("proxies: the bridge's session ended");
-                }
+                *sh.stdin.lock().unwrap() = None;
+                *sh.map.lock().unwrap() = None;
+                if let Some(mut c) = sh.child.lock().unwrap().take() { let _ = c.kill(); let _ = c.wait(); }
+                if stop.load(Ordering::SeqCst) { break; }
+                if began.elapsed() > Duration::from_secs(60) { wait = Duration::from_secs(2); }
+                log::info!("proxies: the bridge's session ended after {} s; again in {} s", began.elapsed().as_secs(), wait.as_secs());
+                let until = Instant::now() + wait;
+                while Instant::now() < until && !stop.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(200)); }
+                wait = (wait * 2).min(Duration::from_secs(30));
             }
         })?;
     }
@@ -201,13 +251,48 @@ pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
         let (sh, stop) = (sh.clone(), stop.clone());
         std::thread::Builder::new().name("proxies-sync".into()).spawn(move || {
             let mut sent: HashMap<String, Sent> = HashMap::new();
+            let mut generation = 0;
             let mut n = 0u64;
+            let mut desktop: Option<String> = None;
+            let mut lowered: Option<String> = None;
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(TICK);
                 n += 1;
+                // reims-vgpu's window is the desktop: Hyprland raises it when clicked, and it goes
+                // back under the Linux windows at once (every tick, so they barely blink).
+                if let Some(desk) = desktop.as_ref() && hypr::active_window().as_deref() == Some(desk.as_str()) && lowered.as_deref() != Some(desk.as_str()) {
+                    hypr::batch_quiet(&[format!("alterzorder bottom,address:{desk}")]);
+                    lowered = Some(desk.clone());
+                } else if desktop.is_some() && hypr::active_window() != desktop {
+                    lowered = None;
+                }
                 if !n.is_multiple_of(3) { continue; }
                 let Some(map) = *sh.map.lock().unwrap() else { continue };
+                // A new bridge session has no proxies yet: send everything again.
+                let g = sh.generation.load(Ordering::SeqCst);
+                if g != generation { sent.clear(); generation = g; }
                 let clients = hypr::clients();
+                // The desktop window: exactly over the monitor, frameless, under the rest.
+                desktop = clients.iter().find(|c| c.class == DESKTOP_CLASS).map(|c| c.address.clone());
+                if let Some(d) = clients.iter().find(|c| c.class == DESKTOP_CLASS) {
+                    let (mx, my) = origin;
+                    let (mw, mh) = (size.0.round() as i32, size.1.round() as i32);
+                    let mut cmds = Vec::new();
+                    if sh.styled.lock().unwrap().insert(d.address.clone()) {
+                        if !d.floating { cmds.push(format!("setfloating address:{}", d.address)); }
+                        cmds.extend(look(&d.address, true));
+                    }
+                    *sh.desktop.lock().unwrap() = Some(d.address.clone());
+                    if d.workspace != crate::session::MAC_WS {
+                        cmds.push(format!("movetoworkspacesilent name:{},address:{}", crate::session::MAC_WS, d.address));
+                    }
+                    if d.at != (mx, my) || d.size != (mw, mh) {
+                        cmds.push(format!("resizewindowpixel exact {mw} {mh},address:{}", d.address));
+                        cmds.push(format!("movewindowpixel exact {mx} {my},address:{}", d.address));
+                        cmds.push(format!("alterzorder bottom,address:{}", d.address));
+                    }
+                    if !cmds.is_empty() { hypr::batch_quiet(&cmds); }
+                }
                 // A minimised window back on the macOS workspace (its Dock icon, the launcher) is
                 // restored: its proxy comes out of the Dock too.
                 let mut back = Vec::new();
@@ -233,6 +318,13 @@ pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
                 // Minimised windows keep their proxy, minimised in the Dock, and no new geometry.
                 let shown: Vec<_> = now.iter().filter(|(id, _, _)| !minimized.contains(id)).cloned().collect();
                 let mut lines = diff(&mut sent, &now, &held.iter().chain(minimized.iter()).cloned().collect());
+                // Each proxied window takes the native look once.
+                let fresh: Vec<String> = {
+                    let mut st = sh.styled.lock().unwrap();
+                    now.iter().filter(|(a, _, _)| st.insert(a.clone())).map(|(a, _, _)| a.clone()).collect()
+                };
+                let cmds: Vec<String> = fresh.iter().flat_map(|a| look(a, true)).collect();
+                if !cmds.is_empty() { hypr::batch_quiet(&cmds); }
                 lines.extend(back);
                 sh.minimized.lock().unwrap().retain(|id| now.iter().any(|(a, _, _)| a == id));
                 // Hyprland's focus brings the proxy to the front in macOS.
@@ -245,12 +337,12 @@ pub fn start(t: &Target, is_ours: fn(&str) -> bool) -> Result<Proxies> {
                     }
                 }
                 for l in &lines {
-                    if !sh.send(l) { return; }
+                    if !sh.send(l) { sent.clear(); break; }
                 }
             }
         })?;
     }
-    Ok(Proxies { stop, child: Mutex::new(child) })
+    Ok(Proxies { stop, sh })
 }
 
 #[cfg(test)]

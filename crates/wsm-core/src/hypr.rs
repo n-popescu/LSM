@@ -214,6 +214,12 @@ pub fn lua_dispatch(cmd: &str) -> Option<String> {
             let f = if name == "movewindowpixel" { "move" } else { "resize" };
             format!("hl.dsp.window.{f}({{x={x}, y={y}, relative={}{w}}})", !exact)
         }
+        // `setprop address:0x... border_size 0` ("unset" gives the config's value back).
+        "setprop" => {
+            let mut it = args.split_whitespace();
+            let (win, prop, value) = (it.next()?, it.next()?, it.next()?);
+            format!("hl.dsp.window.set_prop({{window={}, prop={}, value={}}})", lua_str(win), lua_str(prop), lua_str(value))
+        }
         "sendshortcut" => {
             let (mods, key) = rest.split_once(',')?;
             format!("hl.dsp.send_shortcut({{mods={}, key={}{w}}})", lua_str(mods.trim()), lua_str(key.trim()))
@@ -514,6 +520,7 @@ mod tests {
 
     #[test]
     fn lua_dispatchers() {
+        assert_eq!(lua_dispatch("setprop address:0x1 rounding 0").unwrap(), r#"hl.dsp.window.set_prop({window="address:0x1", prop="rounding", value="0"})"#);
         let t = |c: &str| lua_dispatch(c).unwrap();
         assert_eq!(t("movetoworkspacesilent special:wsm,address:0x1"), r#"hl.dsp.window.move({workspace="special:wsm", follow=false, window="address:0x1"})"#);
         assert_eq!(t("movetoworkspace 2,address:0x1"), r#"hl.dsp.window.move({workspace="2", follow=true, window="address:0x1"})"#);

@@ -594,7 +594,7 @@ fn place_notification(addr: &str) {
     hypr::batch(&cmds);
 }
 
-fn is_ours(class: &str) -> bool { class.starts_with("wsm.macos.") || class == "qemu" || class == "wsm-coherence" }
+fn is_ours(class: &str) -> bool { class.starts_with("wsm.macos.") || class == "qemu" || class == "wsm-coherence" || class == crate::proxies::DESKTOP_CLASS }
 
 fn recent(m: &Mutex<HashMap<String, Instant>>, id: &str, within: Duration) -> bool {
     m.lock().unwrap().get(id).is_some_and(|t| t.elapsed() < within)
