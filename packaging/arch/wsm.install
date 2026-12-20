@@ -6,7 +6,10 @@ post_install() {
                       for now:  echo 1 | sudo tee /sys/module/kvm/parameters/ignore_msrs
   3. OpenCore images: copy firmware/opencore-{intel,amd}.img from the wsm release ZIP into
                       /usr/share/wsm/firmware/ (or ~/.local/share/wsm/runtime/firmware/)
-  4. Check:           wsm doctor
+  4. GPU (optional):  /usr/share/wsm/reims/build.sh builds reims-vgpu (Metal in macOS on your GPU);
+                      needs Linux 7.2+, and macOS 26.4+ in the guest. udmabuf loads from the next
+                      boot; for now:  sudo modprobe udmabuf
+  5. Check:           wsm doctor
   Docs: /usr/share/doc/wsm/LINUX.md
 MSG
 }

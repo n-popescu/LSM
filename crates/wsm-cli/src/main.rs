@@ -162,6 +162,8 @@ enum Cmd {
     },
     /// Create an instance from a base image
     Create {
+        /// Paravirtual GPU (reims-vgpu): Metal in macOS on the host's GPU. Linux: build it first
+        /// with /usr/share/wsm/reims/build.sh; needs Linux 7.2+ and macOS 26.4+ in the guest
         #[arg(long)]
         gpu: bool,
         #[arg(long)]
@@ -459,7 +461,7 @@ fn run() -> Result<i32> {
         Cmd::Create { gpu, base, ram, vcpus, resolution, passthrough } => {
             // Linux: render the guest at the monitor's size so the window maps 1:1 (or exactly 2:1).
             let resolution = resolution.or_else(|| {
-                (!cfg!(windows) && !gpu && wsm_core::hypr::available()).then(wsm_core::hypr::focused_monitor).flatten()
+                (!cfg!(windows) && wsm_core::hypr::available()).then(wsm_core::hypr::focused_monitor).flatten()
                     .map(|(w, h, _)| { let (w, h) = wsm_core::hypr::guest_resolution(w, h); format!("{w}x{h}") })
             });
             let r = rpc("create", name, json!({"gpu": gpu, "base": base.map(|b| b.display().to_string()), "ram": ram, "vcpus": vcpus,

@@ -114,12 +114,13 @@ impl Manager {
         if let Some(r) = args["resolution"].as_str() { m.display = r.to_string(); }
         // Linux desktop (full base, software-rendered): WindowServer, Finder and apps need more than
         // the 2 GiB core default. 6 GiB on hosts with 14+ GiB, else 4 GiB.
-        if !cfg!(windows) && !gpu && m.kind != "lite" && args["ram"].is_null() {
+        // A Linux GPU instance preallocates all of it (shared memfd, see provider): same sizing.
+        if !cfg!(windows) && m.kind != "lite" && args["ram"].is_null() {
             m.ram_mib = if hostinfo::total_ram_mib().unwrap_or(0) >= 14 * 1024 { 6144 } else { 4096 };
         }
         // Software rendering scales with vCPUs; keep two physical cores for QEMU's own threads and
         // the host desktop, so the vCPUs can be pinned (8-core host: 6 vCPUs on cores 2-7).
-        if !cfg!(windows) && !gpu && m.kind != "lite" && args["vcpus"].is_null() {
+        if !cfg!(windows) && m.kind != "lite" && args["vcpus"].is_null() {
             m.vcpus = (hostinfo::physical_core_count().saturating_sub(2) as u32).clamp(2, 8);
         }
         if let Some(list) = args["passthrough"].as_array() {
@@ -135,11 +136,21 @@ impl Manager {
             error!("create '{name}': runtime incomplete, missing {:?}", self.rt.missing());
             bail!("runtime incomplete, missing: {:?}", self.rt.missing());
         }
-        // The paravirtual GPU is reims-vgpu's device, built into WSM's Windows QEMU. A distribution
-        // QEMU on Linux doesn't have it: fail now rather than at first boot.
-        if gpu && !cfg!(windows) && !hostinfo::qemu_has_device(&self.rt.qemu(), "apple-gfx-pci") {
-            bail!("the GPU profile needs a QEMU with reims-vgpu's apple-gfx-pci device ({} has none); \
-                create a core instance (without --gpu) on this host", self.rt.qemu().display());
+        // The paravirtual GPU is reims-vgpu's device: built into WSM's Windows QEMU; on Linux, the
+        // upstream build packaging/arch/reims/build.sh makes. Fail now rather than at first boot.
+        if gpu && !cfg!(windows) {
+            let r = wsm_core::reims::Reims::new(&self.rt);
+            if !r.installed() {
+                bail!("the GPU profile needs reims-vgpu's QEMU, which is not built yet (missing {:?}): run \
+                    /usr/share/wsm/reims/build.sh (packaging/arch/reims/build.sh in the source tree), then create again", r.missing());
+            }
+            anyhow::ensure!(hostinfo::qemu_has_device(&r.qemu(), "reims-graphics-pci"),
+                "{} has no reims-graphics-pci device: rebuild it with packaging/arch/reims/build.sh", r.qemu().display());
+            wsm_core::reims::kext_set(&r.kexts())?;
+            for p in wsm_core::reims::host_problems(&self.rt) {
+                warn!("create '{name}': GPU instance will not start until this is fixed: {p}");
+                progress(&format!("warning: {p}"));
+            }
         }
         std::fs::create_dir_all(d.logs())?;
         ssh::restrict_to_owner(&d.root);
@@ -181,6 +192,14 @@ impl Manager {
             serial: &m.smbios_serial, mlb: &m.smbios_mlb, uuid: &m.smbios_uuid, rom: m.rom(),
         };
         wsm_core::opencore::make_instance_image(&tmpl, std::path::Path::new(&m.oc_image), m.vcpus, &id)?;
+        if m.gpu && !cfg!(windows) {
+            // reims-vgpu's guest drivers, loaded by OpenCore before the kernel starts.
+            let r = wsm_core::reims::Reims::new(&self.rt);
+            let set = wsm_core::reims::kext_set(&r.kexts())?;
+            wsm_core::opencore::add_kexts(std::path::Path::new(&m.oc_image), &r.kexts(), &set)?;
+            debug!("OpenCore for '{}': added {} (reims-vgpu {})", m.name,
+                set.iter().map(|k| k.bundle.as_str()).collect::<Vec<_>>().join(", "), r.commit().unwrap_or_else(|| "?".into()));
+        }
         if m.kind == "lite" {
             wsm_core::opencore::edit_config(std::path::Path::new(&m.oc_image), |cfg| wsm_core::opencore::set_csr(cfg, 0x67))?;
         }
@@ -326,6 +345,13 @@ impl Manager {
             }
         if !self.rt.missing().is_empty() {
             bail!("runtime incomplete, missing: {:?}", self.rt.missing());
+        }
+        if m.gpu && !cfg!(windows) {
+            let problems = wsm_core::reims::host_problems(&self.rt);
+            if !problems.is_empty() {
+                warn!("start '{name}': GPU instance cannot start: {}", problems.join("; "));
+                bail!("this GPU instance cannot start yet:\n  - {}\n(wsm doctor checks all of this)", problems.join("\n  - "));
+            }
         }
         if std::net::TcpListener::bind(("127.0.0.1", m.ssh_port)).is_err() {
             let np = suspend::free_port()?;

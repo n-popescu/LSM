@@ -5,6 +5,7 @@
 //! display = "auto"          # auto | gtk | viewer (Linux: how the macOS screen reaches the host)
 //! background = "on-demand"  # on-demand | always | off
 //! audio = "auto"            # auto | off | pipewire | pa | alsa (macOS sound through the host)
+//! gpu_window = false        # GPU instances (Linux): also open reims-vgpu's own Vulkan window
 //!
 //! [session]
 //! instance = "default"
@@ -30,6 +31,9 @@ pub struct Config {
     pub display: String,
     pub background: String,
     pub audio: String,
+    /// Linux GPU instances: let reims-vgpu open its own window (zero-copy Vulkan) besides the VNC
+    /// socket coherence and the viewer read. Off: the device runs headless.
+    pub gpu_window: bool,
     pub session: Session,
 }
 
@@ -52,7 +56,7 @@ pub struct Session {
 }
 
 impl Default for Config {
-    fn default() -> Self { Config { display: "auto".into(), background: "on-demand".into(), audio: "auto".into(), session: Session::default() } }
+    fn default() -> Self { Config { display: "auto".into(), background: "on-demand".into(), audio: "auto".into(), gpu_window: false, session: Session::default() } }
 }
 
 impl Default for Session {

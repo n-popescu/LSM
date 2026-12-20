@@ -226,6 +226,81 @@ pub fn edit_config(image: &Path, edit: impl FnOnce(&mut plist::Value) -> Result<
     Ok(())
 }
 
+/// Put kext bundles into an OpenCore image: each `src/<bundle>` copied whole to
+/// `EFI/OC/Kexts/<bundle>`, and a `Kernel > Add` entry for each, appended in `set`'s order (the
+/// order OpenCore loads them). An entry for the same bundle already there is replaced. Used for
+/// reims-vgpu's guest kexts (Graft, ReimsGraphics, RgfxGate) on Linux GPU instances.
+pub fn add_kexts(image: &Path, src: &Path, set: &[crate::reims::Kext]) -> Result<()> {
+    {
+        let mut f = OpenOptions::new().read(true).write(true).open(image)?;
+        let (start, len) = fat_partition(&mut f)?;
+        let fs = fatfs::FileSystem::new(Part { f, start, len, pos: 0 }, fatfs::FsOptions::new())
+            .context("opening the OpenCore FAT volume")?;
+        let root = fs.root_dir();
+        let kexts = match root.open_dir("EFI/OC/Kexts") { Ok(d) => d, Err(_) => root.create_dir("EFI/OC/Kexts")? };
+        fn copy<T: fatfs::ReadWriteSeek>(from: &Path, to: &fatfs::Dir<T>) -> Result<()> {
+            for e in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+                let e = e?;
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') { continue; }
+                if e.file_type()?.is_dir() {
+                    let d = match to.open_dir(&name) { Ok(d) => d, Err(_) => to.create_dir(&name)? };
+                    copy(&e.path(), &d)?;
+                } else {
+                    let data = std::fs::read(e.path())?;
+                    let mut w = to.create_file(&name)?;
+                    w.truncate()?;
+                    w.write_all(&data)?;
+                    w.flush()?;
+                }
+            }
+            Ok(())
+        }
+        for k in set {
+            let from = src.join(&k.bundle);
+            anyhow::ensure!(from.join(&k.plist).is_file(), "{} has no {}", from.display(), k.plist);
+            if !k.executable.is_empty() {
+                anyhow::ensure!(from.join(&k.executable).is_file(), "{} has no {}", from.display(), k.executable);
+            }
+            let d = match kexts.open_dir(&k.bundle) { Ok(d) => d, Err(_) => kexts.create_dir(&k.bundle)? };
+            copy(&from, &d)?;
+        }
+        drop(kexts);
+        drop(root);
+        fs.unmount()?;
+    }
+    edit_config(image, |cfg| add_kext_entries(cfg, set))
+}
+
+/// The `Kernel > Add` half of [`add_kexts`].
+pub fn add_kext_entries(cfg: &mut plist::Value, set: &[crate::reims::Kext]) -> Result<()> {
+    use plist::Value;
+    let add = cfg
+        .as_dictionary_mut()
+        .and_then(|r| r.get_mut("Kernel"))
+        .and_then(|k| k.as_dictionary_mut())
+        .and_then(|k| k.get_mut("Add"))
+        .and_then(|a| a.as_array_mut())
+        .context("Kernel/Add missing in config.plist")?;
+    add.retain(|e| {
+        let b = e.as_dictionary().and_then(|d| d.get("BundlePath")).and_then(Value::as_string).unwrap_or("");
+        !set.iter().any(|k| k.bundle == b)
+    });
+    for k in set {
+        let mut e = plist::Dictionary::new();
+        e.insert("Arch".into(), "x86_64".into());
+        e.insert("BundlePath".into(), k.bundle.as_str().into());
+        e.insert("Comment".into(), (if k.comment.is_empty() { "reims-vgpu" } else { &k.comment }).into());
+        e.insert("Enabled".into(), true.into());
+        e.insert("ExecutablePath".into(), k.executable.as_str().into());
+        e.insert("MaxKernel".into(), k.max_kernel.as_str().into());
+        e.insert("MinKernel".into(), k.min_kernel.as_str().into());
+        e.insert("PlistPath".into(), k.plist.as_str().into());
+        add.push(Value::Dictionary(e));
+    }
+    Ok(())
+}
+
 /// Copy an OpenCore image's files into a fresh `mib`-MiB image with the same MBR layout. The
 /// round-2 template is a 503 MiB FAT16 partition holding <1 MB of files, copied for every instance
 /// and builder run; the files, not the free space, are what OVMF and OpenCore need.
@@ -349,5 +424,61 @@ mod tests {
         let ba = v.as_dictionary().unwrap()["NVRAM"].as_dictionary().unwrap()["Add"].as_dictionary().unwrap()
             [APPLE_BOOT_VAR_GUID].as_dictionary().unwrap()["boot-args"].as_string().unwrap().to_string();
         assert_eq!(ba, "-v keepsyms=1 -s");
+    }
+
+    #[test]
+    fn kexts_go_into_the_image_and_kernel_add() {
+        let dir = std::env::temp_dir().join(format!("wsm-oc-kexts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("kexts");
+        for (b, exe) in [("Graft.kext", "Graft"), ("ReimsGraphics.kext", "ReimsGraphics")] {
+            std::fs::create_dir_all(src.join(b).join("Contents/MacOS")).unwrap();
+            std::fs::write(src.join(b).join("Contents/Info.plist"), b"<plist/>").unwrap();
+            std::fs::write(src.join(b).join("Contents/MacOS").join(exe), vec![0xCF; 70_000]).unwrap();
+        }
+        // A bare FAT16 volume with a config.plist that already loads an older Graft.
+        let img = dir.join("oc.img");
+        let f = OpenOptions::new().create(true).read(true).write(true).truncate(true).open(&img).unwrap();
+        f.set_len(16 << 20).unwrap();
+        fatfs::format_volume(Part { f: f.try_clone().unwrap(), start: 0, len: 16 << 20, pos: 0 },
+            fatfs::FormatVolumeOptions::new().fat_type(fatfs::FatType::Fat16)).unwrap();
+        {
+            let fs = fatfs::FileSystem::new(Part { f, start: 0, len: 16 << 20, pos: 0 }, fatfs::FsOptions::new()).unwrap();
+            let r = fs.root_dir();
+            r.create_dir("EFI").unwrap();
+            r.create_dir("EFI/OC").unwrap();
+            let mut w = r.create_file("EFI/OC/config.plist").unwrap();
+            w.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Kernel</key><dict><key>Add</key><array>
+<dict><key>BundlePath</key><string>Lilu.kext</string></dict><dict><key>BundlePath</key><string>Graft.kext</string></dict></array></dict></dict></plist>"#).unwrap();
+            drop(w);
+            drop(r);
+            fs.unmount().unwrap();
+        }
+        let set = crate::reims::parse_set(r#"
+[[kext]]
+BundlePath = "Graft.kext"
+ExecutablePath = "Contents/MacOS/Graft"
+MinKernel = "20.0.0"
+[[kext]]
+BundlePath = "ReimsGraphics.kext"
+ExecutablePath = "Contents/MacOS/ReimsGraphics"
+"#).unwrap();
+        add_kexts(&img, &src, &set).unwrap();
+        let fs = fatfs::FileSystem::new(File::options().read(true).write(true).open(&img).unwrap(), fatfs::FsOptions::new()).unwrap();
+        let mut exe = Vec::new();
+        fs.root_dir().open_file("EFI/OC/Kexts/ReimsGraphics.kext/Contents/MacOS/ReimsGraphics").unwrap().read_to_end(&mut exe).unwrap();
+        assert_eq!(exe.len(), 70_000);
+        let mut raw = Vec::new();
+        fs.root_dir().open_file("EFI/OC/config.plist").unwrap().read_to_end(&mut raw).unwrap();
+        let cfg = plist::Value::from_reader(std::io::Cursor::new(&raw)).unwrap();
+        let add = cfg.as_dictionary().unwrap()["Kernel"].as_dictionary().unwrap()["Add"].as_array().unwrap().clone();
+        let names: Vec<&str> = add.iter().map(|e| e.as_dictionary().unwrap()["BundlePath"].as_string().unwrap()).collect();
+        assert_eq!(names, ["Lilu.kext", "Graft.kext", "ReimsGraphics.kext"]);
+        let g = add[1].as_dictionary().unwrap();
+        assert_eq!(g["MinKernel"].as_string().unwrap(), "20.0.0");
+        assert_eq!(g["Enabled"].as_boolean(), Some(true));
+        assert!(add_kexts(&img, &dir.join("nowhere"), &set).is_err());
+        drop(fs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -95,9 +95,10 @@ impl Manifest {
     /// Device state QEMU can't migrate (reims-vgpu, VFIO): `wsm stop` shuts down instead of suspending.
     pub fn unsuspendable(&self) -> bool { self.gpu || !self.passthrough.is_empty() }
 
-    /// The GPU device loses its Vulkan device above this much guest RAM (round 2).
     pub fn validate(&self) -> Result<()> {
-        anyhow::ensure!(!(self.gpu && self.ram_mib > 4096), "GPU instances are capped at 4096 MiB RAM");
+        // Windows: aljus7's device loses its Vulkan device above this much guest RAM (round 2).
+        // Linux (upstream reims-vgpu) has no such cap; it maps guest RAM through udmabuf.
+        anyhow::ensure!(!(cfg!(windows) && self.gpu && self.ram_mib > 4096), "GPU instances are capped at 4096 MiB RAM");
         anyhow::ensure!(self.ram_mib >= 1024, "RAM below 1024 MiB cannot boot");
         anyhow::ensure!((1..=16).contains(&self.vcpus), "vcpus must be 1..16");
         for a in &self.passthrough {
@@ -119,7 +120,7 @@ mod tests {
         let back: Manifest = toml::from_str(&t).unwrap();
         assert_eq!(back.name, "default");
         m.ram_mib = 8192;
-        assert!(m.validate().is_err());
+        assert_eq!(m.validate().is_err(), cfg!(windows), "only the Windows device has a RAM cap");
     }
 
     #[test]

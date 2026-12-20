@@ -1,0 +1,2 @@
+# reims-vgpu (wsm GPU instances): the guest's RAM reaches the host GPU through udmabuf.
+KERNEL=="udmabuf", GROUP="kvm", MODE="0660"

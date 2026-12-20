@@ -11,6 +11,7 @@ license=('MIT')
 depends=('qemu-system-x86' 'qemu-img' 'qemu-ui-gtk' 'edk2-ovmf' 'openssh' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'perl' 'make')
 optdepends=(
+  'vulkan-tools: wsm doctor checks the GPU for GPU instances (reims-vgpu, Metal in macOS)'
   '7zip: wsm base build / build-lite (reads the installer ISO)'
   'sshfs: wsm mount, and the macOS home in your file manager during the session'
   'curl: wsm base import from a URL'
@@ -55,10 +56,14 @@ package() {
   install -Dm755 "$srcdir/target/release/wsm-coherence" "$pkgdir/usr/bin/wsm-coherence"
   install -Dm644 packaging/linux/wsmd.service   "$pkgdir/usr/lib/systemd/user/wsmd.service"
   install -Dm644 packaging/linux/wsm-kvm.conf   "$pkgdir/etc/modprobe.d/wsm-kvm.conf"
+  install -Dm644 packaging/linux/60-wsm-udmabuf.rules "$pkgdir/usr/lib/udev/rules.d/60-wsm-udmabuf.rules"
+  install -Dm644 packaging/linux/wsm-udmabuf.conf "$pkgdir/usr/lib/modules-load.d/wsm-udmabuf.conf"
   install -Dm644 packaging/linux/wsm-macos.desktop "$pkgdir/usr/share/wayland-sessions/wsm-macos.desktop"
   # Optional: patched QEMU that lifts the ~33 fps VNC cap for per-app windows (see HYPRLAND.md).
   install -Dm755 packaging/arch/qemu-wsm/build.sh "$pkgdir/usr/share/wsm/qemu-wsm/build.sh"
   install -Dm644 packaging/arch/qemu-wsm/vnc-refresh-interval.patch "$pkgdir/usr/share/wsm/qemu-wsm/vnc-refresh-interval.patch"
+  # GPU instances: builds reims-vgpu's QEMU into ~/.local/share/wsm/runtime/reims (per user).
+  install -Dm755 packaging/arch/reims/build.sh "$pkgdir/usr/share/wsm/reims/build.sh"
   # OpenCore templates are not in the repository; drop them here (or in ~/.local/share/wsm/runtime/firmware).
   install -dm755 "$pkgdir/usr/share/wsm/firmware"
   local w="$srcdir/target/release/wsm"

@@ -254,7 +254,8 @@ wsm resolution auto       # match the focused monitor (from the next cold boot)
 wsm resolution 2560x1440
 ```
 
-`wsm doctor` warns when they differ. A suspended VM keeps its old size until it is shut down
+On a GPU instance the size is the virtual GPU's mode and applies from the next start. `wsm doctor`
+warns when they differ. A suspended VM keeps its old size until it is shut down
 (`wsm stop --shutdown`). Rounded corners, borders and shadows of macOS windows in Linux mode come from
 your Hyprland decoration settings, like any other window.
 
@@ -295,6 +296,7 @@ in use, so it is never idle-suspended, whatever the setting.
 display = "auto"          # auto | gtk | viewer: how the macOS screen reaches the host
 background = "on-demand"  # on-demand | always | off
 audio = "auto"            # auto | pipewire | pa | alsa | off
+gpu_window = false        # GPU instances: also open reims-vgpu's own Vulkan window
 
 [session]
 instance = "default"      # the VM the session uses
@@ -317,11 +319,13 @@ Keys use Hyprland's bind syntax (`MODS, key`). Changes apply the next time the a
 
 ## Limits
 
-- **macOS has no GPU here.** macOS has no driver for NVIDIA cards or for QEMU's virtual GPUs, so the
-  macOS desktop and macOS apps are drawn by the CPU. Typing, browsing, office work and Xcode are
-  fine; heavy animations, video editing and Metal apps are not. Linux apps and games are unaffected:
-  they run natively on your GPU in both modes. (A second, macOS-supported AMD card changes this; see
-  [HYPRLAND.md](HYPRLAND.md#native-graphics-pass-through-a-supported-amd-gpu).)
+- **Graphics.** A normal instance has no GPU: macOS has no driver for NVIDIA cards or QEMU's standard
+  virtual GPUs, so the CPU draws the desktop. Typing, browsing, office work and Xcode are fine; heavy
+  animations, video editing and Metal apps are not. A **GPU instance** (`wsm create --gpu`, reims-vgpu)
+  gives macOS Metal on your real GPU through Vulkan. It needs Linux 7.2+ and macOS 26.4+, and can't be
+  suspended (switching away shuts macOS down instead of saving it). See
+  [HYPRLAND.md](HYPRLAND.md#paravirtual-gpu-metal-on-your-gpu-reims-vgpu). Linux apps and games are
+  unaffected: they run natively on your GPU in both modes.
 - **Linux windows keep their own title bars**, and their menus stay inside them. The macOS menu bar
   shows the stand-in's name, not the Linux app's menus.
 - **Stacking**: Linux windows are always above the macOS desktop and its windows. A macOS window

@@ -24,13 +24,25 @@ pub fn random_hex(bytes: usize) -> String {
 #[derive(Debug, Clone)]
 pub struct Runtime {
     pub dir: PathBuf,
+    /// Another QEMU for one instance (Linux GPU instances: reims-vgpu's build), and its data dir.
+    qemu_override: Option<(PathBuf, PathBuf)>,
 }
 
 impl Runtime {
-    pub fn new(dir: PathBuf) -> Self { Self { dir } }
-    pub fn qemu(&self) -> PathBuf { self.tool("qemu", "qemu-system-x86_64") }
+    pub fn new(dir: PathBuf) -> Self { Self { dir, qemu_override: None } }
+    /// The runtime one instance runs on: on Linux, a GPU instance runs reims-vgpu's QEMU.
+    pub fn for_instance(&self, m: &Manifest) -> Runtime {
+        if cfg!(windows) || !m.gpu { return self.clone(); }
+        let r = crate::reims::Reims::new(self);
+        Runtime { dir: self.dir.clone(), qemu_override: Some((r.qemu(), r.data_dir())) }
+    }
+    pub fn qemu(&self) -> PathBuf {
+        if let Some((q, _)) = &self.qemu_override { return q.clone(); }
+        self.tool("qemu", "qemu-system-x86_64")
+    }
     pub fn qemu_img(&self) -> PathBuf { self.tool("qemu", "qemu-img") }
     pub fn bios_dir(&self) -> PathBuf {
+        if let Some((_, d)) = &self.qemu_override { return d.clone(); }
         let own = self.dir.join("qemu").join("pc-bios");
         if cfg!(windows) || own.is_dir() { return own; }
         // Distribution QEMU: its data dir holds the option ROMs (efi-virtio.rom, ...).
@@ -169,10 +181,15 @@ pub const QCOW2_TUNING: &str = "l2-cache-size=16M,cache-clean-interval=600";
 pub fn audio_backend(rt: &Runtime) -> Option<String> {
     if cfg!(windows) { return None; }
     let want = std::env::var("WSM_AUDIO").ok().unwrap_or_else(|| crate::config::load().audio);
-    static DRIVERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let drivers = DRIVERS.get_or_init(|| {
-        let o = Command::new(rt.qemu()).args(["-audiodev", "help"]).output();
-        o.map(|o| String::from_utf8_lossy(&o.stdout).lines().skip(1).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
+    // Probed once per QEMU binary (GPU instances on Linux run reims-vgpu's build).
+    static DRIVERS: std::sync::Mutex<Vec<(PathBuf, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+    let q = rt.qemu();
+    let known = DRIVERS.lock().unwrap().iter().find(|(p, _)| *p == q).map(|(_, d)| d.clone());
+    let drivers = known.unwrap_or_else(|| {
+        let o = Command::new(&q).args(["-audiodev", "help"]).output();
+        let d: Vec<String> = o.map(|o| String::from_utf8_lossy(&o.stdout).lines().skip(1).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default();
+        DRIVERS.lock().unwrap().push((q.clone(), d.clone()));
+        d
     });
     match want.as_str() {
         "off" | "none" => None,
@@ -234,17 +251,32 @@ pub const APPLESMC: &str = "isa-applesmc,osk=ourhardworkbythesewordsguardedpleas
 
 /// QEMU command line. `incoming` adds `-incoming unix:<instance>/migrate.sock` for a resume.
 pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) -> Vec<String> {
+    let rt = &rt.for_instance(m);
+    // Linux GPU instance: reims-vgpu's reims-graphics-pci (Metal in the guest, Vulkan on the host).
+    let reims = m.gpu && !cfg!(windows);
     let mut a: Vec<String> = Vec::new();
     let mut p = |s: &str| a.push(s.to_string());
     p("-L"); p(&fwd(&rt.bios_dir()));
     // debug-threads names QEMU's threads ("CPU 0/KVM", ...), so pinning, `wsm doctor` and the health
     // log can tell vCPUs from the display and I/O threads. Linux only.
     p("-name"); p(&if cfg!(windows) { format!("wsm-{}", m.name) } else { format!("wsm-{},debug-threads=on", m.name) });
-    p("-machine"); p("q35");
+    if reims {
+        // The device's library imports guest RAM into Vulkan through udmabuf: RAM must be a shared
+        // memfd, allocated whole at start (no huge-page faults stalling vCPUs later). Its 1 GiB
+        // BAR 2 must fit below 4 GiB, which q35 only leaves room for with 1 GiB of RAM there.
+        p("-machine"); p("q35,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G");
+        p("-object"); p(&format!("memory-backend-memfd,id=ram,size={}M,share=on,prealloc=on,prealloc-threads={}",
+            m.ram_mib, m.vcpus.clamp(1, 8)));
+    } else {
+        p("-machine"); p("q35");
+    }
     p("-accel"); p(&host_accel(&m.accel));
     // Invariant TSC gives macOS a stable, cheap clocksource (smoother timing), but QEMU refuses to
     // migrate a VM that has it: only for instances that can't be suspended anyway.
-    if m.unsuspendable() && !cfg!(windows) {
+    if reims {
+        // vmware-cpuid-freq hands macOS the TSC frequency directly (upstream's measured setup).
+        p("-cpu"); p(&format!("{CPU_MODEL},+invtsc,vmware-cpuid-freq=on"));
+    } else if m.unsuspendable() && !cfg!(windows) {
         p("-cpu"); p(&format!("{CPU_MODEL},+invtsc"));
     } else {
         p("-cpu"); p(CPU_MODEL);
@@ -258,7 +290,9 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     }
     if m.gpu {
         p("-global"); p("ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off");
-        p("-device"); p("pcie-root-port,bus=pcie.0,addr=0x1,slot=1,x-speed=16,x-width=32");
+        // reims-vgpu's QEMU is newer: the link properties lost their x- prefix there.
+        p("-device"); p(if reims { "pcie-root-port,bus=pcie.0,addr=0x1,slot=1,speed=16,width=32" }
+            else { "pcie-root-port,bus=pcie.0,addr=0x1,slot=1,x-speed=16,x-width=32" });
     }
     p("-device"); p(APPLESMC);
     p("-drive"); p(&format!("if=pflash,format=raw,readonly=on,file={}", fwd(&rt.ovmf_code())));
@@ -280,7 +314,11 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     }
     p("-netdev"); p(&format!("user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:{}-:22", m.ssh_port));
     p("-device"); p(&format!("virtio-net-pci,netdev=net0,id=net0,mac={},addr=0x3", m.mac));
-    if m.gpu {
+    if reims {
+        p("-vga"); p("none");
+        let r = crate::reims::Reims::new(rt);
+        p("-device"); p(&format!("reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,romfile={},resolution={}", fwd(&r.rom()), m.display));
+    } else if m.gpu {
         p("-vga"); p("none");
         let dev = serde_json::json!({
             "driver": "apple-gfx-pci", "id": "gfx", "bus": "pcie.0", "addr": "0x4", "displays": 1,
@@ -328,7 +366,7 @@ pub fn build_argv(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) 
     } else {
         p("-display"); p("none");
     }
-    if !cfg!(windows) && !m.gpu {
+    if !cfg!(windows) {
         // Always-on, viewer-on-demand display (`wsm gui start`): like the hidden GPU window on Windows,
         // the desktop keeps running while no window shows it. A socket file, not a TCP port.
         p("-vnc"); p(&format!("unix:{}", fwd(&d.vnc_sock())));
@@ -364,7 +402,12 @@ pub fn build_env(m: &Manifest, rt: &Runtime, logs: &Path) -> Vec<(String, String
         e.push(("QEMU_VNC_REFRESH_MS".into(), vnc_refresh_ms(refresh_hz()).to_string()));
         e.extend(crate::hypr::session_env());
     }
-    if m.gpu {
+    if m.gpu && !cfg!(windows) {
+        // Headless unless asked: the device still feeds QEMU's console, so the VNC socket (coherence,
+        // viewer) shows the accelerated desktop. With gpu_window the library also opens its window.
+        if !crate::config::load().gpu_window { e.push(("REIMS_VGPU_WINDOW".into(), "0".into())); }
+        e.push(("REIMS_VGPU_LOG".into(), "info".into()));
+    } else if m.gpu {
         e.push(("REIMS_VGPU_WINDOW".into(), "1".into()));
         e.push(("REIMS_VGPU_LOG".into(), "info".into()));
         e.push(("REIMS_VGPU_STATS".into(), "1".into()));
@@ -397,6 +440,7 @@ pub fn rotate_log(dir: &Path, name: &str, keep: usize) {
 }
 
 pub fn spawn(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) -> Result<u32> {
+    let rt = &rt.for_instance(m);
     std::fs::create_dir_all(d.logs())?;
     rotate_log(&d.logs(), "qemu.err.log", 5);
     rotate_log(&d.logs(), "serial.log", 5);
@@ -432,7 +476,7 @@ pub fn spawn(m: &Manifest, d: &InstanceDirs, rt: &Runtime, incoming: bool) -> Re
     let pid = child.id();
     drop(t);
     log::info!("QEMU for '{}' started: pid {pid}, {} display, {}", m.name,
-        if m.gpu { "apple-gfx".to_string() } else { format!("{:?}", desktop_display(rt)) }, if incoming { "incoming migration" } else { "cold boot" });
+        if m.gpu { (if cfg!(windows) { "apple-gfx" } else { "reims-graphics, VNC" }).to_string() } else { format!("{:?}", desktop_display(rt)) }, if incoming { "incoming migration" } else { "cold boot" });
     // Reap QEMU when it exits and say how: a crash otherwise only shows up as "not running" later.
     {
         let (name, err_log, t0) = (m.name.clone(), d.logs().join("qemu.err.log"), std::time::Instant::now());
@@ -565,9 +609,31 @@ mod tests {
     fn gpu_argv_has_device_and_incoming() {
         let (m, d, rt) = fixture(true);
         let a = build_argv(&m, &d, &rt, true);
-        assert!(a.iter().any(|x| x.contains("apple-gfx-pci")));
+        assert!(a.iter().any(|x| x.contains(if cfg!(windows) { "apple-gfx-pci" } else { "reims-graphics-pci" })));
         assert!(a.windows(2).any(|w| w[0] == "-incoming" && w[1] == "unix:C:/w/instances/default/migrate.sock"));
         assert!(a.windows(2).any(|w| w[0] == "-m" && w[1] == "4096M"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_gpu_argv_is_reims_vgpu_with_vnc() {
+        let (m, d, rt) = fixture(true);
+        let a = build_argv(&m, &d, &rt, false);
+        let has = |w0: &str, w1: &str| a.windows(2).any(|w| w[0] == w0 && w[1] == w1);
+        assert!(has("-machine", "q35,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G"));
+        assert!(a.iter().any(|x| x.starts_with("memory-backend-memfd,id=ram,size=4096M,share=on,prealloc=on")));
+        assert!(a.iter().any(|x| x == "reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,romfile=C:/rt/reims/ReimsGraphics.rom,resolution=1920x1080"));
+        assert!(has("-vga", "none") && has("-display", "none"));
+        assert!(has("-vnc", "unix:C:/w/instances/default/vnc.sock"), "coherence and the viewer read the VNC socket");
+        assert!(has("-L", "C:/rt/reims/share/qemu"), "reims-vgpu's QEMU uses its own firmware dir");
+        assert!(a.iter().any(|x| x.ends_with(",+invtsc,vmware-cpuid-freq=on")));
+        assert!(a.iter().any(|x| x.contains("speed=16,width=32") && !x.contains("x-speed")));
+        assert!(!a.iter().any(|x| x.contains("VGA")));
+        assert_eq!(rt.for_instance(&m).qemu(), Path::new("C:/rt/reims/bin/qemu-system-x86_64"));
+        let (core, _, _) = fixture(false);
+        assert_eq!(rt.for_instance(&core).qemu(), rt.qemu());
+        let env = build_env(&m, &rt, Path::new("/tmp"));
+        assert!(env.iter().any(|(k, v)| k == "REIMS_VGPU_WINDOW" && v == "0"), "headless by default");
     }
 
     #[test]

@@ -45,14 +45,23 @@ wsm mode       # switch the whole desktop between Linux and macOS (or Super+Ctrl
 
 The full tour, settings and honest limits: **[docs/SESSION.md](docs/SESSION.md)**.
 
-### The limit to know first
+### The limit to know first: graphics
 
-macOS has drivers only for Apple GPUs and a few AMD Radeon generations. **It cannot use NVIDIA cards
-or QEMU's virtual GPUs**, so on most Linux PCs macOS is drawn by the CPU. Typing, browsing, office
-work, Xcode and most apps are fine; animations, video editing and Metal apps are slow or unavailable.
-Linux apps and games are unaffected: they run natively in both modes. A second, macOS-supported AMD
-card passed through to the VM gives macOS full Metal
-([HYPRLAND.md](docs/HYPRLAND.md#native-graphics-pass-through-a-supported-amd-gpu)).
+macOS has drivers only for Apple GPUs and a few AMD Radeon generations, and no NVIDIA driver can be
+ported into it. There are three ways to draw macOS:
+
+- **Paravirtual GPU (`wsm create --gpu`, new, experimental on Linux).** WSM builds
+  [reims-vgpu](https://github.com/tqmane/reims-vgpu), a virtual GPU whose own macOS drivers give macOS
+  a Metal device. The host runs that work on your real GPU through Vulkan (NVIDIA, AMD or Intel), so
+  macOS gets hardware acceleration on an RTX card. It needs **Linux 7.2+** and **macOS 26.4+** in the
+  guest, and GPU instances can't be suspended
+  ([HYPRLAND.md](docs/HYPRLAND.md#paravirtual-gpu-metal-on-your-gpu-reims-vgpu)).
+- **Software (the default).** The CPU draws macOS. Typing, browsing, office work, Xcode and most
+  apps are fine; animations, video editing and Metal apps are slow or unavailable.
+- **Passthrough.** A second, macOS-supported AMD card gets native Metal
+  ([HYPRLAND.md](docs/HYPRLAND.md#native-graphics-pass-through-a-supported-amd-gpu)).
+
+Linux apps and games are unaffected in every case: they run natively in both modes.
 
 ## Quick start (Arch Linux)
 
@@ -109,7 +118,7 @@ terminal.
 | command | does |
 |---|---|
 | `wsm start [--cold]` / `wsm stop [--shutdown\|--kill]` | resume or cold boot / suspend (default) |
-| `wsm create [--ram MiB] [--vcpus N] [--resolution WxH] [--passthrough PCI] [--gpu]` / `wsm delete` | instances (overlays on a read-only base) |
+| `wsm create [--ram MiB] [--vcpus N] [--resolution WxH] [--passthrough PCI] [--gpu]` / `wsm delete` | instances (overlays on a read-only base); `--gpu`: paravirtual GPU, Metal on your GPU |
 | `wsm list`, `wsm status` | |
 | `wsm snapshot [save\|list\|restore\|delete] [NAME]` | disk snapshots of a stopped or suspended instance |
 | `wsm base build\|build-lite\|import\|export\|list` | make or move a base image |

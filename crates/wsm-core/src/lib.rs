@@ -13,6 +13,7 @@ pub mod paths;
 pub mod proto;
 pub mod provider;
 pub mod qmp;
+pub mod reims;
 pub mod seed;
 pub mod ssh;
 pub mod suspend;

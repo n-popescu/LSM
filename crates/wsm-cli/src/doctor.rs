@@ -269,7 +269,7 @@ fn host_checks(r: &mut Report, home: &Path, rt: &Runtime, fix: bool) {
         let inst = wsm_core::config::load().session.instance;
         if let Ok(home) = paths::home()
             && let Ok(m) = wsm_core::manifest::Manifest::load(&paths::InstanceDirs::new(&home, &inst).manifest())
-            && !m.gpu && m.display != format!("{gw}x{gh}") {
+            && m.display != format!("{gw}x{gh}") {
             r.warn("desktop size", format!("'{inst}' draws {} but this monitor wants {gw}x{gh}: macOS is scaled, so blurrier or wasting CPU", m.display),
                 format!("wsm -n {inst} resolution auto (applies at the next cold boot)"));
         }
@@ -306,6 +306,7 @@ fn host_checks(r: &mut Report, home: &Path, rt: &Runtime, fix: bool) {
     }
 
     r.section("Graphics");
+    reims_checks(r, rt);
     gpu_checks(r);
 
     r.section("Storage");
@@ -353,6 +354,49 @@ fn governor_check(r: &mut Report) {
     }
 }
 
+/// The paravirtual GPU (reims-vgpu, `wsm create --gpu`): Metal in macOS on the host's Vulkan GPU.
+#[cfg(not(windows))]
+fn reims_checks(r: &mut Report, rt: &wsm_core::provider::Runtime) {
+    use wsm_core::reims;
+    let b = reims::Reims::new(rt);
+    let missing = b.missing();
+    if missing.is_empty() {
+        let dev = hostinfo::qemu_has_device(&b.qemu(), "reims-graphics-pci");
+        r.check(dev, Status::Fail, "reims-vgpu", format!("built at {} (commit {})", b.dir.display(), b.commit().unwrap_or_else(|| "?".into())),
+            format!("{} has no reims-graphics-pci device", b.qemu().display()), "rebuild: /usr/share/wsm/reims/build.sh");
+    } else {
+        r.info("reims-vgpu", format!("not built ({} missing): GPU instances (Metal) need it", missing[0].display()));
+    }
+    let gpu_instances = paths::home().ok().map(|h| {
+        std::fs::read_dir(h.join("instances")).into_iter().flatten().flatten()
+            .filter_map(|e| wsm_core::manifest::Manifest::load(&e.path().join("manifest.toml")).ok()).filter(|m| m.gpu).collect::<Vec<_>>()
+    }).unwrap_or_default();
+    // Hard requirements only matter once there is (or will be) a GPU instance.
+    let need = if missing.is_empty() || !gpu_instances.is_empty() { Status::Fail } else { Status::Info };
+    match reims::host_kernel() {
+        Some(v) => r.check(reims::kernel_problem(v).is_none(), need, "kernel for reims-vgpu", format!("Linux {}.{}", v.0, v.1),
+            reims::kernel_problem(v).unwrap_or_default(), "pacman -Syu (linux 7.2+), then reboot"),
+        None => r.info("kernel for reims-vgpu", "version unreadable"),
+    }
+    let udma = reims::udmabuf_problem();
+    r.check(udma.is_none(), need, "/dev/udmabuf", "usable", udma.clone().unwrap_or_default(),
+        "see docs/HYPRLAND.md, 'Paravirtual GPU'");
+    match reims::vulkan_devices() {
+        Some(d) if !d.is_empty() => r.ok("Vulkan", d.join("; ")),
+        Some(_) => r.check(false, need, "Vulkan", "", "no hardware Vulkan device (only llvmpipe or none)",
+            "install your GPU's Vulkan driver: nvidia-utils, vulkan-radeon or vulkan-intel"),
+        None => r.info("Vulkan", "vulkaninfo not installed (pacman -S vulkan-tools) to check the GPU's Vulkan driver"),
+    }
+    let nvidia = hostinfo::pci_gpus().iter().any(|g| g.vendor == 0x10de);
+    if nvidia && let Some(have) = reims::host_max_map_count() {
+        let ram = gpu_instances.iter().map(|m| m.ram_mib as u64).max().unwrap_or(8192);
+        let (want, suggest) = reims::max_map_count(ram);
+        r.check(have >= want, Status::Warn, "vm.max_map_count", format!("{have} (enough for {ram} MiB on NVIDIA)"),
+            format!("{have}: below {want}, NVIDIA copies guest buffers instead of mapping them (slower)"),
+            format!("echo vm.max_map_count={suggest} | sudo tee /etc/sysctl.d/90-wsm-gpu.conf && sudo sysctl --system"));
+    }
+}
+
 #[cfg(not(windows))]
 fn gpu_checks(r: &mut Report) {
     let pci = hostinfo::pci_gpus();
@@ -369,8 +413,8 @@ fn gpu_checks(r: &mut Report) {
         if support.starts_with("yes") && hostinfo::check_vfio_device(&g.addr).is_ok() { ready = true; }
     }
     if !pci.iter().any(|g| hostinfo::macos_gpu_support(g).starts_with("yes")) {
-        r.info("graphics", "no macOS-capable GPU: the desktop is software-rendered (no Metal; animations and video are choppy).\n\
-            Real-machine graphics need a second GPU macOS supports (RX 5000/6000 except 6400/6500/6700) passed through");
+        r.info("passthrough", "no GPU macOS has a driver for (only RX 5000/6000 except 6400/6500/6700 can be passed through); \
+            use the paravirtual GPU above (`wsm create --gpu`) for Metal");
         return;
     }
     let iommu = std::fs::read_dir("/sys/kernel/iommu_groups").is_ok_and(|mut d| d.next().is_some());
@@ -509,7 +553,7 @@ fn instance_checks(r: &mut Report, home: &Path, rt: &Runtime) {
         } else { "stopped".into() };
         let disk = std::fs::metadata(d.disk()).map(|x| x.len() >> 30).unwrap_or(0);
         r.info(format!("'{n}'"), format!("{state}; {} MiB RAM, {} vCPUs, {}, overlay {disk} GiB, ssh port {}{}", m.ram_mib, m.vcpus,
-            if m.gpu { "GPU".to_string() } else { format!("display {}", m.display) }, m.ssh_port,
+            if m.gpu { format!("GPU, display {}", m.display) } else { format!("display {}", m.display) }, m.ssh_port,
             if m.passthrough.is_empty() { String::new() } else { format!(", passthrough {:?}", m.passthrough) }));
         if let Some(host) = hostinfo::total_ram_mib() && m.ram_mib as u64 > host * 6 / 10 {
             r.warn(format!("'{n}' RAM"), format!("{} MiB is over 60% of the host's {} MiB", m.ram_mib, host),
@@ -518,7 +562,7 @@ fn instance_checks(r: &mut Report, home: &Path, rt: &Runtime) {
         #[cfg(target_os = "linux")]
         {
             let cores = hostinfo::physical_core_count();
-            if !m.gpu && m.vcpus as usize >= cores {
+            if m.vcpus as usize >= cores {
                 r.warn(format!("'{n}' vCPUs"), format!("{} vCPUs on {cores} physical cores: none left for QEMU's display thread and the host, so no pinning", m.vcpus),
                     format!("recreate with --vcpus {}", cores.saturating_sub(2).max(2)));
             }
@@ -534,6 +578,34 @@ fn instance_checks(r: &mut Report, home: &Path, rt: &Runtime) {
 }
 
 /// A running VM, inspected live.
+/// A running GPU instance: macOS new enough for reims-vgpu's drivers (26.4+), and are they loaded?
+#[cfg(target_os = "linux")]
+fn guest_gpu_check(r: &mut Report, n: &str, m: &wsm_core::manifest::Manifest, d: &paths::InstanceDirs) {
+    let key = d.keys().join("id_ed25519");
+    let t = wsm_core::ssh::Target { user: &m.user, port: m.ssh_port, key: &key };
+    let cmd = "sw_vers -productVersion; kextstat 2>/dev/null | grep -ci reims; system_profiler SPDisplaysDataType 2>/dev/null | grep -i -m1 metal";
+    let Ok(o) = wsm_core::ssh::exec(&t, &["sh".into(), "-c".into(), cmd.into()]) else { return };
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    let mut lines = out.lines();
+    let ver = lines.next().unwrap_or("").trim().to_string();
+    let loaded = lines.next().and_then(|l| l.trim().parse::<u32>().ok()).unwrap_or(0);
+    let metal = lines.next().unwrap_or("").trim().to_string();
+    let new_enough = macos_at_least(&ver, (26, 4));
+    r.check(new_enough, Status::Fail, &format!("'{n}' macOS"), format!("{ver} (reims-vgpu needs 26.4+)"),
+        format!("{ver}: reims-vgpu's drivers need macOS 26.4 or later"),
+        format!("update macOS: System Settings > General > Software Update, or `sudo softwareupdate -i -a -R` in `wsm -n {n} shell` (or build the base from a 26.4+ installer)"));
+    r.check(loaded > 0, Status::Warn, &format!("'{n}' GPU driver"), format!("{loaded} reims-vgpu kexts loaded{}", if metal.is_empty() { String::new() } else { format!("; {metal}") }),
+        "no reims-vgpu kext loaded: macOS is using the firmware framebuffer",
+        "`wsm logs qemu` and serial.log; the OpenCore image is regenerated at create/resolution (reims-vgpu kexts in EFI/OC/Kexts)");
+}
+
+/// "26.4.1" >= (26, 4)?
+#[cfg(target_os = "linux")]
+fn macos_at_least(ver: &str, min: (u32, u32)) -> bool {
+    let mut it = ver.trim().split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (it.next().unwrap_or(0), it.next().unwrap_or(0)) >= min
+}
+
 #[cfg(target_os = "linux")]
 fn running_checks(r: &mut Report, n: &str, m: &wsm_core::manifest::Manifest, d: &paths::InstanceDirs, pid: u32) {
     use wsm_core::health;
@@ -562,13 +634,14 @@ fn running_checks(r: &mut Report, n: &str, m: &wsm_core::manifest::Manifest, d: 
             r.info(format!("'{n}' pinning"), format!("{} (vCPU cores: {})", if some { "partly pinned" } else { "not pinned" }, aff.join(" | ")));
         }
     }
-    if !m.gpu {
-        match health::env_of(pid, "QEMU_VNC_REFRESH_MS") {
-            Some(ms) => r.ok(format!("'{n}' refresh"), format!("QEMU_VNC_REFRESH_MS={ms} (~{} Hz for per-app windows with the patched QEMU)", 1000 / ms.parse::<u32>().unwrap_or(30).max(1))),
-            None => r.info(format!("'{n}' refresh"), "started by an older wsm: restart the VM to pick up the refresh setting"),
-        }
+    match health::env_of(pid, "QEMU_VNC_REFRESH_MS") {
+        Some(ms) => r.ok(format!("'{n}' refresh"), format!("QEMU_VNC_REFRESH_MS={ms} (~{} Hz for per-app windows with the patched QEMU)", 1000 / ms.parse::<u32>().unwrap_or(30).max(1))),
+        None => r.info(format!("'{n}' refresh"), "started by an older wsm: restart the VM to pick up the refresh setting"),
     }
     let banner = wsm_core::ssh::banner(m.ssh_port);
+    if banner && m.gpu {
+        guest_gpu_check(r, n, m, d);
+    }
     r.check(banner, Status::Warn, &format!("'{n}' SSH"), format!("port {} answers", m.ssh_port), format!("port {} does not answer yet", m.ssh_port),
         "still booting, or sshd is down: `wsm shell --serial`");
     match health::measure(pid, Duration::from_secs(1)) {
@@ -602,5 +675,15 @@ mod tests {
         assert_eq!(j["checks"][2]["status"], "fail");
         assert_eq!(j["checks"][1]["fix"], "do y");
         assert!(j["checks"][0].get("fix").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_version_floor() {
+        assert!(macos_at_least("26.4", (26, 4)));
+        assert!(macos_at_least("26.7.2", (26, 4)));
+        assert!(macos_at_least("27.0", (26, 4)));
+        assert!(!macos_at_least("26.3", (26, 4)));
+        assert!(!macos_at_least("", (26, 4)));
     }
 }

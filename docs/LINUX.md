@@ -12,7 +12,7 @@ adds the shared desktop session ([SESSION.md](SESSION.md)).
 | QMP / serial / migration | Winsock AF_UNIX, ACL owner+SYSTEM | AF_UNIX socket files, mode 0600 in a 0700 dir |
 | runtime home | `%LOCALAPPDATA%\wsm` | `$XDG_DATA_HOME/wsm` (`~/.local/share/wsm`) |
 | `wsm mount` | WebDAV drive letter | `sshfs` into `~/wsm/<instance>` |
-| desktop | GPU profile window (reims-vgpu, Metal) | the shared session on Hyprland (two modes), or the desktop on a workspace; software-rendered, or native with a passed-through AMD GPU |
+| desktop | GPU profile window (reims-vgpu, Metal) | the shared session on Hyprland (two modes), or the desktop on a workspace; software-rendered, Metal on your GPU (`--gpu`, reims-vgpu), or native with a passed-through AMD GPU |
 | apps | | one app list for both systems: launchers, Dock, Spotlight, Open With |
 | clipboard | | text, images and files, both ways |
 | sound | | macOS through PipeWire/PulseAudio/ALSA |

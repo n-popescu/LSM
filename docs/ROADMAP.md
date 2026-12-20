@@ -27,9 +27,9 @@ Next:
 
 ## Linux: graphics
 
-- Software rendering is the ceiling on NVIDIA hosts: macOS has no driver, and no paravirtual GPU macOS
-  can use exists for Linux hosts yet. reims-vgpu (Windows) shows it is possible; a Linux port is the
-  big open item.
+- Paravirtual GPU on Linux: upstream reims-vgpu is integrated (`wsm create --gpu`). Next: validate on
+  real NVIDIA/AMD hosts, present frames to coherence windows without the VNC read-back (dma-buf
+  export from the device to Wayland), and let GPU instances suspend once the device can migrate.
 - AMD passthrough works for supported cards; showing its picture in a Hyprland window needs a frame
   capture path macOS guests don't have.
 

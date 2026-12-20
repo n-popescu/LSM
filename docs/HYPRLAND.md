@@ -108,9 +108,9 @@ running Hyprland instance itself through `$XDG_RUNTIME_DIR/hypr/*/hyprland.lock`
 ## Performance: what to expect
 
 macOS ships drivers only for Apple GPUs and a few AMD Radeon generations. **It has no driver for
-QEMU's virtual GPUs or for NVIDIA cards**, so on a typical Linux box (an RTX 4070 Ti Super, for
-example) it draws the entire desktop with the CPU, with no Metal. WSM keeps that path as fast as it
-can:
+QEMU's standard virtual GPUs or for NVIDIA cards**, so a normal instance draws the entire desktop with
+the CPU, with no Metal. A GPU instance (next section) changes that. For the software path, WSM keeps
+things as fast as it can:
 
 | Layer | What WSM does |
 |---|---|
@@ -128,6 +128,62 @@ browsing, office work and Xcode builds are fine. Window animations, Mission Cont
 effects, video and anything using Metal are choppy or unavailable. No setting fixes this, because the
 missing piece is a GPU that macOS can drive. Linux apps and games are not affected: in either session
 mode they run natively on your GPU.
+
+## Paravirtual GPU: Metal on your GPU (reims-vgpu)
+
+Porting NVIDIA's driver into macOS isn't possible: there is no NVIDIA macOS driver for anything newer
+than Pascal, and the RTX driver stack (GSP firmware, closed kernel interfaces) has no macOS
+counterpart to port to. What works is the reverse: give macOS a virtual GPU it *does* have a driver
+for, and run that GPU's work on the real one. [reims-vgpu](https://github.com/tqmane/reims-vgpu)
+does exactly that:
+
+- macOS sees `reims-graphics-pci`, with reims-vgpu's own kexts (Graft, ReimsGraphics, RgfxGate) and a
+  Metal driver bundle, so apps get a real `MTLDevice`;
+- QEMU's side translates the Metal commands to Vulkan and runs them on your GPU (tested upstream on
+  RTX 2080, 3090 and 5080 Laptop, and Radeon 780M);
+- the guest's RAM is shared with the GPU through `/dev/udmabuf`, without copies.
+
+WSM integrates it as the Linux GPU profile (`wsm create --gpu`). Everything else works the same
+(coherence windows, both session modes, Dock, clipboard, sound, shared folders), because the device
+also feeds QEMU's console, which WSM reads over the VNC socket as before.
+
+### Requirements
+
+| | |
+|---|---|
+| Host kernel | **Linux 7.2 or later**. Before 7.2, udmabuf over huge pages is malformed and the GPU reads the wrong guest pages; upstream's QEMU refuses older kernels |
+| `/dev/udmabuf` | read/write for the `kvm` group. The package loads the module at boot (`/usr/lib/modules-load.d/wsm-udmabuf.conf`) and sets the permissions (`/usr/lib/udev/rules.d/60-wsm-udmabuf.rules`) |
+| Vulkan | your GPU's driver: `nvidia-utils` (NVIDIA), `vulkan-radeon` (AMD), `vulkan-intel`; `vulkan-tools` lets `wsm doctor` check it |
+| NVIDIA | `vm.max_map_count` high enough to map all guest RAM (`wsm doctor` prints the exact value and command) |
+| Guest | **macOS 26.4 or later**. The base is labelled 26.3; build the base from a 26.4+ installer, or update macOS inside the guest (`sudo softwareupdate -i -a -R` in `wsm shell`) |
+| RAM | all guest RAM is allocated when the VM starts (shared memfd); 6 GiB by default on 16 GB hosts |
+
+### Setup
+
+```sh
+/usr/share/wsm/reims/build.sh     # or packaging/arch/reims/build.sh; 10-30 min, into ~/.local/share/wsm/runtime/reims
+wsm doctor                        # "Graphics": kernel, udmabuf, Vulkan, map count, the build
+wsm create -n gpu --gpu           # OpenCore gets the reims-vgpu kexts; resolution = your monitor's
+wsm -n gpu gui start              # or [session] instance = "gpu" in config.toml for the shared session
+wsm doctor                        # with it running: the guest's macOS version and whether the driver loaded
+```
+
+The build script pins a tested reims-vgpu commit (`REIMS_REV=` picks another) and applies WSM's VNC
+refresh patch to its QEMU, so coherence windows follow the monitor's refresh rate.
+
+### How it is wired, and its limits
+
+- QEMU runs headless (`REIMS_VGPU_WINDOW=0`). The desktop reaches Hyprland through the VNC socket,
+  which costs one read-back copy per frame. `gpu_window = true` in config.toml also opens
+  reims-vgpu's own Vulkan window, which shows the full desktop with no copy.
+- **No suspend.** The device blocks migration, so `wsm stop`, idle and `on_exit = "suspend"` shut
+  macOS down cleanly instead (passthrough instances behave the same). Boot to desktop takes a
+  cold boot each time.
+- One GPU instance runs at a time.
+- It is young software: upstream lists known issues (some WebGL content, video decode paths). Bugs
+  in the device or the guest drivers belong upstream; `wsm logs qemu` holds the device's log.
+- Not tested by WSM on real hardware yet (the CI has no GPU). The argv, OpenCore injection and host
+  checks are unit-tested, and the build was checked against upstream's sources.
 
 ## Native graphics: pass through a supported AMD GPU
 

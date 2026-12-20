@@ -2,6 +2,20 @@
 
 ## Unreleased (Linux fork)
 
+### Paravirtual GPU on Linux (Metal in macOS on the host's GPU)
+- `wsm create --gpu` on Linux runs upstream reims-vgpu: macOS gets the `reims-graphics-pci` device and
+  its Metal driver; the host runs the work on its GPU through Vulkan (NVIDIA, AMD, Intel).
+- `packaging/arch/reims/build.sh` (installed as `/usr/share/wsm/reims/build.sh`) builds a pinned
+  reims-vgpu commit's QEMU, with wsm's VNC refresh patch, into `~/.local/share/wsm/runtime/reims`.
+- The instance's OpenCore image gets reims-vgpu's guest kexts (`Kernel > Add`); guest RAM is a
+  preallocated shared memfd, with 1 GiB below 4 GiB for the device's BAR; headless device, with the
+  desktop on the VNC socket so coherence and both session modes work unchanged (`gpu_window = true`
+  also opens the device's own Vulkan window).
+- No 4 GiB RAM cap on Linux; GPU instances size RAM, vCPUs and resolution like desktop instances.
+- `wsm doctor`: kernel 7.2+, `/dev/udmabuf`, Vulkan devices, `vm.max_map_count` on NVIDIA, the build;
+  for a running GPU instance, the guest's macOS version (26.4+) and whether the driver loaded.
+- Package: udmabuf loaded at boot, `/dev/udmabuf` for the `kvm` group.
+
 ### Linux and Arch support
 - KVM host support: Unix sockets for the daemon, QMP, serial and migration; the distribution's QEMU,
   OVMF and OpenCore templates; sshfs for `wsm mount`. Arch `PKGBUILD`, systemd user unit, modprobe
