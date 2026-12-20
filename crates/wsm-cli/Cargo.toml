@@ -20,3 +20,4 @@ clap_complete = "4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process"] }
+signal-hook-registry = "1"

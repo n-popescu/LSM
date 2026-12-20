@@ -17,7 +17,7 @@ use crate::linuxapps::{self, App};
 use crate::{macapps, settings, shared, tray};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -199,6 +199,8 @@ struct Agent {
     /// they were on), given back in Linux mode.
     parked: Mutex<Vec<(String, String)>>,
     coherence: Mutex<Option<(Child, ChildStdin)>>,
+    /// Whether `hide_bar` ran last (both are often the same toggle, so each runs only to change it).
+    bar_hidden: Mutex<bool>,
     /// The person's own values of `MAC_INPUT`'s settings, while macOS mode holds them.
     saved_input: Mutex<Option<Vec<(String, String)>>>,
     /// macOS mode's proxy windows (`proxies`), dropped in Linux mode.
@@ -351,7 +353,7 @@ impl Agent {
                 let other_ws = monitors.iter().find(|(n, _)| Some(n) != guest.as_ref()).map(|(_, ws)| ws.clone());
                 if let Some(ws) = guest_ws.clone().or_else(hypr::active_workspace).filter(|w| w != MAC_WS) { *self.prev_ws.lock().unwrap() = Some(ws); }
                 self.coherence_cmd("desktop");
-                sh(&self.cfg.hide_bar);
+                self.bar(false);
                 self.apply_binds(Mode::MacOs, false);
                 let mut cmds = Vec::new();
                 if let (Some(from), Some(to)) = (guest_ws.filter(|w| w != MAC_WS), other_ws.filter(|w| w != MAC_WS)) {
@@ -378,7 +380,7 @@ impl Agent {
                     .map(|c| format!("movetoworkspacesilent name:{MAC_WS},address:{}", c.address)).collect();
                 if !min.is_empty() { hypr::batch(&min); }
                 self.coherence_cmd("apps");
-                sh(&self.cfg.show_bar);
+                self.bar(true);
                 let back = self.prev_ws.lock().unwrap().clone().unwrap_or_else(|| "1".into());
                 let back_ws = if back.parse::<i64>().is_ok() { back.clone() } else { format!("name:{back}") };
                 self.apply_binds(Mode::Linux, false);
@@ -390,12 +392,19 @@ impl Agent {
                     if c.workspace != MAC_WS { continue; }
                     let (ws, floating) = match w.home.take() {
                         Some((ws, f)) => (if ws.parse::<i64>().is_ok() { ws } else { format!("name:{ws}") }, f),
-                        None if w.born_on_mac => (back_ws.clone(), false),
-                        None => continue,
+                        // No home recorded (opened in macOS mode, or before this agent): back where
+                        // Linux mode was, tiled.
+                        None => (back_ws.clone(), false),
                     };
                     w.born_on_mac = false;
                     cmds.push(format!("movetoworkspacesilent {ws},address:{addr}"));
                     if !floating && c.floating { cmds.push(format!("settiled address:{addr}")); }
+                }
+                // Windows this agent never tracked: the same.
+                let tracked: HashSet<String> = self.windows.lock().unwrap().keys().cloned().collect();
+                for c in clients.values().filter(|c| c.workspace == MAC_WS && !is_ours(&c.class) && !tracked.contains(&c.address)) {
+                    cmds.push(format!("movetoworkspacesilent {back_ws},address:{}", c.address));
+                    if c.floating { cmds.push(format!("settiled address:{}", c.address)); }
                 }
                 // And the windows parked on the other monitor go back to the guest's.
                 for (addr, ws) in self.parked.lock().unwrap().drain(..) {
@@ -483,6 +492,13 @@ impl Agent {
             (Some("quit"), _) => { *self.quitting.lock().unwrap() = true; "bye".into() }
             _ => format!("error: unknown command {line:?}"),
         }
+    }
+
+    fn bar(&self, show: bool) {
+        let mut hidden = self.bar_hidden.lock().unwrap();
+        if *hidden != show { return; }
+        sh(if show { &self.cfg.show_bar } else { &self.cfg.hide_bar });
+        *hidden = !show;
     }
 
     /// `MAC_INPUT` on (saving the person's values first) or off (giving them back).
@@ -620,6 +636,8 @@ const MAC_INPUT: [(&str, &str); 4] = [
     ("cursor:no_warps", "true"), ("general:resize_on_border", "false"),
 ];
 
+static SIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn is_ours(class: &str) -> bool { class.starts_with("wsm.macos.") || class == "qemu" || class == "wsm-coherence" || class == crate::proxies::DESKTOP_CLASS }
 
 fn recent(m: &Mutex<HashMap<String, Instant>>, id: &str, within: Duration) -> bool {
@@ -717,7 +735,7 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     let agent = Arc::new(Agent {
         name: name.to_string(), cfg: cfg.clone(), exe: std::env::current_exe()?,
         target: (m.user.clone(), m.ssh_port, key), gpu: m.gpu,
-        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), parked: Mutex::new(Vec::new()), coherence: Mutex::new(None), proxies: Mutex::new(None), saved_input: Mutex::new(None), quitting: Mutex::new(false),
+        mode: Mutex::new(Mode::Linux), prev_ws: Mutex::new(None), parked: Mutex::new(Vec::new()), coherence: Mutex::new(None), proxies: Mutex::new(None), saved_input: Mutex::new(None), bar_hidden: Mutex::new(false), quitting: Mutex::new(false),
         catalog: Mutex::new(if cfg.dock_apps { linuxapps::catalog() } else { Vec::new() }),
         adhoc: Mutex::default(), windows: Mutex::default(), launched: Mutex::default(), host_opened: Mutex::default(), jobs: Mutex::new(None),
     });
@@ -767,8 +785,14 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
     s.set_read_timeout(Some(Duration::from_secs(1)))?;
     let mut r = BufReader::new(s);
     let mut line = String::new();
+    // Stopped by a signal (pkill, systemd, the session ending): still give Hyprland back as it was.
+    #[cfg(target_os = "linux")]
+    for sig in [rustix::process::Signal::TERM, rustix::process::Signal::INT, rustix::process::Signal::HUP] {
+        // SAFETY: the action only stores to an atomic, which is async-signal-safe.
+        let _ = unsafe { signal_hook_registry::register(sig.as_raw(), || SIGNALLED.store(true, std::sync::atomic::Ordering::SeqCst)) };
+    }
     loop {
-        if *agent.quitting.lock().unwrap() { break; }
+        if *agent.quitting.lock().unwrap() || SIGNALLED.load(std::sync::atomic::Ordering::SeqCst) { break; }
         line.clear();
         match r.read_line(&mut line) {
             Ok(0) => { log::info!("session: Hyprland closed its event socket (session ending)"); break; }
@@ -803,6 +827,9 @@ pub fn agent(name: &str, start: Option<&str>) -> Result<i32> {
             _ => {}
         }
     }
+    // Linux mode undoes all macOS mode did: binds, the bar, window looks, input settings, the
+    // desktop window, windows' workspaces.
+    if *agent.mode.lock().unwrap() == Mode::MacOs { log::info!("session: {}", agent.set_mode(Mode::Linux)); }
     *agent.quitting.lock().unwrap() = true;
     *agent.proxies.lock().unwrap() = None;
     agent.mac_input(false);
