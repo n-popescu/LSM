@@ -75,7 +75,7 @@ wsm create                                                    # sized for this m
 wsm mode                                                      # the shared session
 ```
 
-Then add `exec-once = wsm session agent` to `hyprland.conf`, and preferably build the patched QEMU
+Then add `exec-once = wsm session agent` to `hyprland.conf` (or the `hl.on("hyprland.start", ...)` equivalent in `hyprland.lua`, see [HYPRLAND.md](docs/HYPRLAND.md#hyprland-config)), and preferably build the patched QEMU
 for full-refresh-rate macOS windows (`/usr/share/wsm/qemu-wsm/build.sh`). Details, the one-time KVM
 setting and the OpenCore templates: [docs/LINUX.md](docs/LINUX.md).
 

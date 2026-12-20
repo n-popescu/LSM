@@ -51,6 +51,12 @@ To have everything ready as soon as Hyprland starts, add this to `~/.config/hypr
 exec-once = wsm session agent
 ```
 
+or, with a Lua config (`hyprland.lua`, Hyprland 0.57+):
+
+```lua
+hl.on("hyprland.start", function() hl.exec_cmd("wsm session agent") end)
+```
+
 Otherwise the first `wsm mode` (or the first macOS app you open from a launcher) starts it. The agent
 does its setup once per start, in the background: it logs macOS in, shares the folders, syncs both app
 lists and applies your settings. Nothing waits for it.
@@ -87,6 +93,13 @@ Hyprland's own `exit`:
 bind = SUPER SHIFT, E, exec, wsm session exit
 ```
 
+```lua
+hl.bind("SUPER + SHIFT + E", hl.dsp.exec_cmd("wsm session exit"))
+```
+
+(HyDE already uses Super+Shift+E for its file menu. Pick another combination there, such as
+Super+Ctrl+Shift+E.)
+
 ## The two modes
 
 ### macOS mode
@@ -119,6 +132,8 @@ bind = SUPER SHIFT, E, exec, wsm session exit
   windowrulev2 = float, class:^(wsm\.macos\.)
   windowrulev2 = noborder, class:^(wsm\.macos\.)
   ```
+
+  In `hyprland.lua`: `hl.window_rule({ name = "wsm_macos_windows", match = { class = "^(wsm\\.macos\\.)" }, float = true, border_size = 0 })`.
 
 **Switching back to Linux mode** restores everything: the bar, your binds, the workspace you were on.
 Every window that macOS mode moved returns to its own workspace, tiled again if it was tiled. Windows

@@ -26,7 +26,7 @@ Defaults on Linux:
   each direction, which scales a crisp 2:1. Set it at creation (`wsm create --resolution 2560x1440`)
   or later (`wsm resolution auto|WxH`, applied at the next cold boot).
 - **RAM** = 6 GiB on hosts with 14 GiB or more (4 GiB otherwise); `--ram` overrides.
-- **vCPUs** = physical cores minus 2 (6 on an 8-core Ryzen 7 7800X), each pinned to its own core.
+- **vCPUs** = physical cores minus 2 (6 on an 8-core Ryzen 7 5800X), each pinned to its own core.
   QEMU's own threads get the other two. `--vcpus` overrides (pinning is skipped when no core is left).
 - **macOS UI tuning**: the first `wsm gui start` runs `wsm tune` once. It turns off transparency,
   motion and window animations and disables display sleep; Spotlight stays on so app search works.
@@ -84,7 +84,14 @@ JPEG quality, 30 fps by default (`--fps`).
 macOS mode in the shared session is the better way: there, Linux windows are real windows drawn by
 Hyprland.
 
-## hyprland.conf
+## Hyprland config
+
+Hyprland reads either `hyprland.conf` (hyprlang) or, from 0.57, `hyprland.lua`. wsm works with both.
+It detects which one the session uses (only a Lua config answers `hyprctl eval`). For a Lua config,
+it translates its dispatchers and runtime binds into `hl.dsp.*` / `hl.bind` calls
+(`crates/wsm-core/src/hypr.rs`).
+
+`hyprland.conf`:
 
 ```ini
 # The shared session, ready at login (see SESSION.md).
@@ -101,6 +108,34 @@ windowrulev2 = workspace special:wsm silent, title:^(QEMU \(wsm-)
 bind = SUPER, M, exec, wsm gui start
 bind = SUPER SHIFT, M, exec, wsm gui stop
 ```
+
+`hyprland.lua` (or a file next to it, pulled in with `require`):
+
+```lua
+hl.on("hyprland.start", function() hl.exec_cmd("wsm session agent") end)
+
+hl.window_rule({
+    name = "wsm_macos_windows",
+    match = { class = "^(wsm\\.macos\\.)" },
+    float = true,
+    border_size = 0,
+    no_shadow = true,
+})
+
+-- Only with display = "gtk".
+hl.window_rule({ name = "wsm_gtk_desktop", match = { title = "^(QEMU \\(wsm-)" }, workspace = "special:wsm silent" })
+
+hl.bind("SUPER + M", hl.dsp.exec_cmd("wsm gui start"))
+hl.bind("SUPER + SHIFT + M", hl.dsp.exec_cmd("wsm gui stop"))
+```
+
+The binds that `wsm session agent` sets at runtime (`toggle_key`, `launcher_key`) are written in hyprlang
+form in `config.toml` (`"SUPER CTRL, M"`), whatever the config dialect. A config reload drops them,
+so the agent sets them again on Hyprland's `configreloaded` event.
+
+The guest desktop takes the size and refresh rate of the focused monitor. On a multi-monitor setup,
+pin it to one monitor with `monitor = "DP-1"` (the output name from `hyprctl monitors`) in
+`~/.config/wsm/config.toml`.
 
 `wsm gui start -w 2` (or `WSM_WORKSPACE=2`) uses a numbered workspace instead of the named one.
 

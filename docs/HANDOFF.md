@@ -1,7 +1,8 @@
 # Handoff: setting WSM up on the real machine, and what to do next
 
-This is for a Claude Code session running on the owner's PC (Arch Linux, Hyprland, Ryzen 7 7800X,
-RTX 4070 Ti Super, 16 GB RAM). Everything so far was written in a cloud container with no KVM, no
+This is for a Claude Code session running on the owner's PC (Arch Linux, Hyprland 0.57 with
+HyDE and a **Lua** config, Ryzen 7 5800X, RTX 4070 Ti 12 GB, 16 GB RAM, `/home` on btrfs; monitors
+DP-1 2560x1440@180 and HDMI-A-1 1920x1080@72). Everything so far was written in a cloud container with no KVM, no
 GPU and no Hyprland. The Linux side is unit-tested and CI-tested, and the native macOS app (WSM
 Bridge) is built and tested on a macOS CI runner. **Nothing has run end to end on real hardware
 yet.** The first job is to bring it up and fix what breaks. After that, carry on with the open work
@@ -47,28 +48,51 @@ wsm doctor                              # fix everything it reports, in order
 ```
 
 - **OpenCore templates**: `firmware/opencore-{intel,amd}.img` from the upstream WSM release ZIP go in
-  `~/.local/share/wsm/runtime/firmware/`. The 7800X is AMD, so the AMD image is the one used. I
-  couldn't inspect that image from the cloud (no network access to the release): check its
-  `config.plist` (`Kernel > Add`, the AMD patches, `SecureBootModel`, `csr-active-config`) when the
-  GPU kexts are added, see below.
+  `~/.local/share/wsm/runtime/firmware/`. On Linux the **Intel** image is used on any x86 host,
+  AMD included (`hostinfo::oc_variant`: KVM virtualises CPUID fully and `ignore_msrs` absorbs the
+  Intel-only MSRs that the AMD patches exist for under WHPX). `WSM_OC_VARIANT=amd` forces the AMD
+  one if the Intel image doesn't boot on the 5800X. Nobody has inspected the image yet: check its
+  `config.plist` (`Kernel > Add`, `SecureBootModel`, `csr-active-config`) when the GPU kexts are
+  added, see below.
 - **Base image**: `wsm base build --iso <macOS Tahoe installer ISO>` (1–2 h, unattended). The owner
   provides the installer; nothing Apple is bundled. **For the GPU, macOS must be 26.4 or later.**
   Either build the base from a 26.4+ installer, or update inside the guest.
 - **Instance**: `wsm create` (software rendering), or `wsm create -n gpu --gpu` for reims-vgpu
   (needs `/usr/share/wsm/reims/build.sh` first, plus Linux 7.2+, `/dev/udmabuf` and NVIDIA
   `vm.max_map_count`: `wsm doctor` prints the exact commands).
-- **Hyprland**: add to `~/.config/hypr/hyprland.conf`:
-
-  ```ini
-  exec-once = wsm session agent
-  windowrulev2 = float, class:^(wsm\.macos\.)
-  windowrulev2 = noborder, class:^(wsm\.macos\.)
-  bind = SUPER SHIFT, E, exec, wsm session exit
-  ```
+- **Hyprland**: the owner's config is `~/.config/hypr/hyprland.lua` (Hyprland 0.57, HyDE), not
+  `hyprland.conf`. The WSM part is `~/.config/hypr/wsm.lua`, loaded with `check_require("wsm")` at
+  the end of `hyprland.lua`: the `wsm.macos.*` window rule (float, `border_size = 0`), the logout
+  bind on **Super+Ctrl+Shift+E** (Super+Shift+E is HyDE's file menu) and the agent at
+  `hyprland.start`. That last one is gated on `instances/default/manifest.toml` existing, so it does
+  nothing until `wsm create`. In a Lua session `hyprctl keyword` doesn't exist and `hyprctl dispatch`
+  takes Lua only. `hypr.rs` detects that and translates (see HYPRLAND.md "Hyprland config").
 
   Optionally, `[session] instance = "gpu"` in `~/.config/wsm/config.toml` to use the GPU instance for
   the session. `wsm mode` (Super+Ctrl+M) switches modes.
 - `systemctl --user enable --now wsmd` and, if wanted, `wsm background always`.
+
+## 1b. State on the real machine (2026-12-20)
+
+Done, without root:
+- built (`cargo build --release`), binaries in `~/.local/bin` (no package yet: `makepkg -si` needs
+  sudo). Reinstall after a change: `install -m755 -t ~/.local/bin target/release/{wsm,wsmd,wsm-coherence}`.
+- `~/.local/share/wsm/instances` created with `chattr +C` (btrfs, no copy-on-write).
+- `~/.config/wsm/config.toml`: `monitor = "DP-1"` (new setting: without it the guest was sized for
+  whichever monitor had focus, often the 1080p one).
+- Hyprland layer ported to the Lua dialect and checked live on 0.57.2: every dispatcher wsm uses,
+  runtime binds and submaps (no duplicates when the agent restarts), socket2 events unchanged
+  (`openwindow`, `movewindowv2`, `closewindow`, `configreloaded`).
+- doctor: an audio check that tells "no sound server" apart from "QEMU lacks the audio module".
+
+Still open, needs the owner (root, or files that aren't on the machine):
+- `kvm.ignore_msrs=1` (FAIL in doctor; the guest panics without it).
+- packages: `qemu-img` (FAIL; even `suspend_smoke` stops without it), `qemu-ui-gtk`,
+  `qemu-audio-pipewire` (QEMU has no audio driver at all now), `sshfs`, `vulkan-tools`;
+  `vm.max_map_count=4194304` for the GPU instance.
+- the OpenCore template (`opencore-intel.img`) from the upstream release ZIP.
+- a macOS Tahoe installer ISO (26.4+ for the GPU instance).
+- then: `suspend_smoke`, `wsm base build`, `wsm create`, and the checklist below from step 1.
 
 ## 2. Bring-up checklist (never run on real hardware)
 
